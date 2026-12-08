@@ -19,7 +19,7 @@ def parse_money(value: Any) -> Decimal:
     return amount.quantize(CENT, rounding=ROUND_HALF_UP)
 
 
-def normalize_dummyjson(payload: bytes) -> list[dict[str, Any]]:
+def normalize_dummyjson(payload: bytes, source: str = "dummyjson") -> list[dict[str, Any]]:
     try:
         data = json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -50,8 +50,6 @@ def normalize_dummyjson(payload: bytes) -> list[dict[str, Any]]:
                 raise ValueError("Product quantities must be positive integers")
             unit_price = parse_money(product.get("price"))
             line_total = parse_money(product.get("total", unit_price * quantity))
-            if line_total < 0:
-                raise ValueError("Product totals must be non-negative")
             subtotal += unit_price * quantity
             items.append(
                 {
@@ -72,8 +70,8 @@ def normalize_dummyjson(payload: bytes) -> list[dict[str, Any]]:
         discount_total = max(Decimal("0"), reported_total - grand_total).quantize(CENT)
         normalized.append(
             {
-                "id": str(uuid.uuid5(ORDER_NAMESPACE, "dummyjson:" + source_order_id)),
-                "source": "dummyjson",
+                "id": str(uuid.uuid5(ORDER_NAMESPACE, source + ":" + source_order_id)),
+                "source": source,
                 "source_order_id": source_order_id,
                 "customer_ref": str(cart.get("userId", "")) or None,
                 "order_time_utc": now,
@@ -81,7 +79,7 @@ def normalize_dummyjson(payload: bytes) -> list[dict[str, Any]]:
                 "subtotal": reported_total,
                 "discount_total": discount_total,
                 "grand_total": grand_total,
-                "status": "synthetic_cart",
+                "status": "synthetic_order" if source == "synthetic" else "synthetic_cart",
                 "items": items,
             }
         )

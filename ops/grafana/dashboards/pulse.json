@@ -1,0 +1,104 @@
+{
+  "title": "PulseCommerce",
+  "uid": "pulsecommerce",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "title": "Backlog and in-flight batches",
+      "id": 1,
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pulse-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "pulse_queue_backlog",
+          "refId": "A"
+        },
+        {
+          "expr": "pulse_queue_pending",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "title": "Committed orders per second",
+      "id": 2,
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pulse-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "rate(pulse_orders_committed_total[1m])",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "title": "Active workers and DLQ entries",
+      "id": 3,
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pulse-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "pulse_workers_active",
+          "refId": "A"
+        },
+        {
+          "expr": "pulse_dlq_entries",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "title": "Processing p95 in seconds",
+      "id": 4,
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pulse-prometheus"
+      },
+      "targets": [
+        {
+          "expr": "pulse_processing_p95_seconds",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

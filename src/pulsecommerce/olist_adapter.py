@@ -9,6 +9,14 @@ from typing import Any
 
 from pulsecommerce.normalize import CENT, ORDER_NAMESPACE, parse_money
 
+OLIST_FILES = {
+    "orders": "olist_orders_dataset.csv",
+    "customers": "olist_customers_dataset.csv",
+    "items": "olist_order_items_dataset.csv",
+    "products": "olist_products_dataset.csv",
+}
+OLIST_TRANSLATION = "product_category_name_translation.csv"
+
 
 def _read_csv(path: Path) -> list[dict[str, str]]:
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -19,12 +27,7 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
 
 
 def build_olist_payload(data_dir: Path) -> tuple[bytes, int]:
-    required = {
-        "orders": data_dir / "olist_orders_dataset.csv",
-        "customers": data_dir / "olist_customers_dataset.csv",
-        "items": data_dir / "olist_order_items_dataset.csv",
-        "products": data_dir / "olist_products_dataset.csv",
-    }
+    required = {key: data_dir / filename for key, filename in OLIST_FILES.items()}
     missing = [path.name for path in required.values() if not path.is_file()]
     if missing:
         raise FileNotFoundError("Missing Olist CSV files: " + ", ".join(missing))
@@ -33,7 +36,7 @@ def build_olist_payload(data_dir: Path) -> tuple[bytes, int]:
     customers = {row["customer_id"]: row for row in _read_csv(required["customers"])}
     products = {row["product_id"]: row for row in _read_csv(required["products"])}
 
-    translation_path = data_dir / "product_category_name_translation.csv"
+    translation_path = data_dir / OLIST_TRANSLATION
     translations = {}
     if translation_path.is_file():
         translations = {

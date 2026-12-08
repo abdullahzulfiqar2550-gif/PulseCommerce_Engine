@@ -39,10 +39,6 @@ def _read_rows(payload: bytes) -> list[dict[str, str]]:
     ]
 
 
-def csv_row_count(payload: bytes) -> int:
-    return len(_read_rows(payload))
-
-
 def _parse_timestamp(value: str) -> datetime:
     if not value:
         raise ValueError("OrderDate must not be empty")

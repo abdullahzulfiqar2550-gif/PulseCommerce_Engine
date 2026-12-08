@@ -16,6 +16,7 @@ from redis.exceptions import RedisError
 
 from pulsecommerce.config import (
     CLAIM_IDLE_MS,
+    WC_STORE_URL,
     CONSUMER_GROUP,
     DB_PORT,
     DLQ_STREAM_NAME,
@@ -248,7 +249,7 @@ def load_monitor_data() -> dict[str, Any]:
                 """
                 SELECT worker_id,
                        percentile_cont(0.95)
-                           WITHIN GROUP (ORDER BY processing_time_ms) / 1000.0
+                           WITHIN GROUP (ORDER BY commit_observed_ms) / 1000.0
                            AS p95_seconds
                 FROM pipeline_metrics
                 WHERE recorded_at >= NOW() - INTERVAL '30 minutes'
@@ -261,12 +262,13 @@ def load_monitor_data() -> dict[str, Any]:
                 cursor,
                 """
                 SELECT currency, COUNT(*) AS orders,
-                       SUM(grand_total) AS revenue
+                       SUM(grand_total) AS order_value
                 FROM orders
+                WHERE source = 'woocommerce'
                 GROUP BY currency
                 ORDER BY currency
                 """,
-                ["Currency", "Orders", "Revenue"],
+                ["Currency", "Orders", "Order value"],
             )
             recent_batches = _frame(
                 cursor,
@@ -605,7 +607,7 @@ def render_pipeline_monitor() -> None:
             f"DLQ after {MAX_DELIVERIES} deliveries"
         )
         if not data["currency_data"].empty:
-            st.markdown("**Recorded order totals by currency**")
+            st.markdown("**WooCommerce order value by currency**")
             st.dataframe(data["currency_data"], hide_index=True)
 
     with st.expander("Recent batches, orders, and dead-letter details"):
@@ -636,114 +638,115 @@ def render_pipeline_controls() -> None:
             active_workers = []
             st.warning(f"Could not list workers because Redis is unavailable: {error}")
 
-        start, services, initialize, stop_services = st.columns(4)
-        if start.button(
-            "Start pipeline",
-            type="primary",
-            help="Start Redis/PostgreSQL, initialize the schema, and start a worker if none is active.",
-            use_container_width=True,
-        ):
-            if _run_command(
-                "Start Redis and PostgreSQL",
-                ["docker", "compose", "up", "-d", "--wait"],
-                timeout_seconds=240,
-            ) and _run_command(
-                "Initialize database",
-                [sys.executable, "-m", "pulsecommerce.init_db"],
+        if os.getenv("PULSE_COMPOSE_DEMO") != "1":
+            start, services, initialize, stop_services = st.columns(4)
+            if start.button(
+                "Start pipeline",
+                type="primary",
+                help="Start Redis/PostgreSQL, initialize the schema, and start a worker if none is active.",
+                use_container_width=True,
             ):
+                if _run_command(
+                    "Start Redis and PostgreSQL",
+                    ["docker", "compose", "up", "-d", "--wait"],
+                    timeout_seconds=240,
+                ) and _run_command(
+                    "Initialize database",
+                    [sys.executable, "-m", "pulsecommerce.init_db"],
+                ):
+                    try:
+                        active_workers = _active_worker_ids()
+                        if active_workers:
+                            st.success(
+                                "Infrastructure is ready; active worker(s): "
+                                + ", ".join(active_workers)
+                            )
+                        else:
+                            worker_id, log_path = _launch_worker()
+                            _rerun_after_worker_action(
+                                f"Started {worker_id}. Worker log: {log_path}"
+                            )
+                    except (OSError, RedisError, RuntimeError) as error:
+                        st.error(f"Could not start a worker: {error}")
+
+            if services.button("Start services", use_container_width=True):
+                _run_command(
+                    "Start Redis and PostgreSQL",
+                    ["docker", "compose", "up", "-d", "--wait"],
+                    timeout_seconds=240,
+                )
+            if stop_services.button("Stop services", use_container_width=True):
+                _run_command(
+                    "Stop Redis and PostgreSQL",
+                    ["docker", "compose", "down"],
+                    timeout_seconds=120,
+                )
+            if initialize.button("Initialize database", use_container_width=True):
+                _run_command(
+                    "Initialize database",
+                    [sys.executable, "-m", "pulsecommerce.init_db"],
+                )
+
+            st.markdown("**Workers**")
+            worker_start, worker_select, worker_stop = st.columns([1, 2, 1])
+            if worker_start.button("Start worker", use_container_width=True):
                 try:
-                    active_workers = _active_worker_ids()
-                    if active_workers:
-                        st.success(
-                            "Infrastructure is ready; active worker(s): "
-                            + ", ".join(active_workers)
-                        )
-                    else:
-                        worker_id, log_path = _launch_worker()
-                        _rerun_after_worker_action(
-                            f"Started {worker_id}. Worker log: {log_path}"
-                        )
+                    worker_id, log_path = _launch_worker()
+                    _rerun_after_worker_action(
+                        f"Started {worker_id}. Worker log: {log_path}"
+                    )
                 except (OSError, RedisError, RuntimeError) as error:
                     st.error(f"Could not start a worker: {error}")
 
-        if services.button("Start services", use_container_width=True):
-            _run_command(
-                "Start Redis and PostgreSQL",
-                ["docker", "compose", "up", "-d", "--wait"],
-                timeout_seconds=240,
+            worker_ids = active_workers
+            selected_worker = worker_select.selectbox(
+                "Active worker",
+                options=worker_ids or ["No active workers"],
+                disabled=not worker_ids,
+                label_visibility="collapsed",
             )
-        if stop_services.button("Stop services", use_container_width=True):
-            _run_command(
-                "Stop Redis and PostgreSQL",
-                ["docker", "compose", "down"],
-                timeout_seconds=120,
-            )
-        if initialize.button("Initialize database", use_container_width=True):
-            _run_command(
-                "Initialize database",
-                [sys.executable, "-m", "pulsecommerce.init_db"],
-            )
-
-        st.markdown("**Workers**")
-        worker_start, worker_select, worker_stop = st.columns([1, 2, 1])
-        if worker_start.button("Start worker", use_container_width=True):
-            try:
-                worker_id, log_path = _launch_worker()
-                _rerun_after_worker_action(
-                    f"Started {worker_id}. Worker log: {log_path}"
-                )
-            except (OSError, RedisError, RuntimeError) as error:
-                st.error(f"Could not start a worker: {error}")
-
-        worker_ids = active_workers
-        selected_worker = worker_select.selectbox(
-            "Active worker",
-            options=worker_ids or ["No active workers"],
-            disabled=not worker_ids,
-            label_visibility="collapsed",
-        )
-        if worker_stop.button(
-            "Stop worker",
-            disabled=not worker_ids,
-            use_container_width=True,
-        ):
-            try:
-                remaining = _request_worker_stops([selected_worker])
-                if remaining:
-                    st.warning(
-                        f"Stop requested; still waiting for: {', '.join(remaining)}"
-                    )
-                else:
-                    _rerun_after_worker_action(f"Stopped {selected_worker}.")
-            except RedisError as error:
-                st.error(f"Could not stop {selected_worker}: {error}")
-
-        if st.button(
-            "Stop pipeline",
-            help="Gracefully stop active workers, then stop Redis and PostgreSQL.",
-        ):
-            try:
-                active_workers = _active_worker_ids()
-                remaining = _request_worker_stops(active_workers)
-            except RedisError as error:
-                st.error(f"Could not safely stop workers because Redis failed: {error}")
-            else:
-                if remaining:
-                    st.warning(
-                        "Services remain running because these workers did not "
-                        f"stop: {', '.join(remaining)}"
-                    )
-                else:
-                    if _run_command(
-                        "Stop Redis and PostgreSQL",
-                        ["docker", "compose", "down"],
-                        timeout_seconds=120,
-                    ):
-                        st.session_state["pipeline_control_notice"] = (
-                            "Pipeline stopped."
+            if worker_stop.button(
+                "Stop worker",
+                disabled=not worker_ids,
+                use_container_width=True,
+            ):
+                try:
+                    remaining = _request_worker_stops([selected_worker])
+                    if remaining:
+                        st.warning(
+                            f"Stop requested; still waiting for: {', '.join(remaining)}"
                         )
-                        load_monitor_data.clear()
-                        st.rerun()
+                    else:
+                        _rerun_after_worker_action(f"Stopped {selected_worker}.")
+                except RedisError as error:
+                    st.error(f"Could not stop {selected_worker}: {error}")
+
+            if st.button(
+                "Stop pipeline",
+                help="Gracefully stop active workers, then stop Redis and PostgreSQL.",
+            ):
+                try:
+                    active_workers = _active_worker_ids()
+                    remaining = _request_worker_stops(active_workers)
+                except RedisError as error:
+                    st.error(f"Could not safely stop workers because Redis failed: {error}")
+                else:
+                    if remaining:
+                        st.warning(
+                            "Services remain running because these workers did not "
+                            f"stop: {', '.join(remaining)}"
+                        )
+                    else:
+                        if _run_command(
+                            "Stop Redis and PostgreSQL",
+                            ["docker", "compose", "down"],
+                            timeout_seconds=120,
+                        ):
+                            st.session_state["pipeline_control_notice"] = (
+                                "Pipeline stopped."
+                            )
+                            load_monitor_data.clear()
+                            st.rerun()
 
         st.markdown("**Ingest and recovery**")
         kaggle_csv = PROJECT_ROOT / "data" / "inbox" / "Ecommerce_2000.csv"
@@ -757,7 +760,7 @@ def render_pipeline_controls() -> None:
             (PROJECT_ROOT / "data" / filename).is_file()
             for filename in olist_files
         )
-        ingest_columns = st.columns(3)
+        ingest_columns = st.columns(4)
         if ingest_columns[0].button(
             "Download Kaggle CSV",
             use_container_width=True,
@@ -788,6 +791,18 @@ def render_pipeline_controls() -> None:
                 timeout_seconds=180,
             )
 
+        if ingest_columns[3].button(
+            "Import WooCommerce orders",
+            disabled=not WC_STORE_URL,
+            help="Configure WC_STORE_URL and a read-only API key in .env.",
+            use_container_width=True,
+        ):
+            _run_command(
+                "Import WooCommerce orders",
+                [sys.executable, "-m", "pulsecommerce.ingest", "--woocommerce"],
+                timeout_seconds=300,
+            )
+
         olist, reconcile = st.columns(2)
         if olist.button(
             "Ingest Olist CSVs",
@@ -805,6 +820,31 @@ def render_pipeline_controls() -> None:
                 "Reconcile pending batches",
                 [sys.executable, "-m", "pulsecommerce.reconcile"],
             )
+
+        st.markdown("**Demo and replay**")
+        burst, poison = st.columns(2)
+        if burst.button("Queue 8 synthetic batches", use_container_width=True):
+            _run_command("Queue demo burst", [sys.executable, "-m", "pulsecommerce.benchmark", "--demo", "burst"])
+        if poison.button("Queue malformed batch", use_container_width=True):
+            _run_command("Queue malformed batch", [sys.executable, "-m", "pulsecommerce.benchmark", "--demo", "poison"])
+
+        try:
+            with redis_client() as client:
+                dead_letters = client.xrevrange(DLQ_STREAM_NAME, count=20)
+        except RedisError:
+            dead_letters = []
+        if dead_letters:
+            dlq_ids = {entry_id: fields.get("batch_id", "") for entry_id, fields in dead_letters}
+            selected_entry = st.selectbox(
+                "Dead-letter entry",
+                options=list(dlq_ids),
+                format_func=lambda entry_id: f"{entry_id} / {dlq_ids[entry_id]}",
+            )
+            if st.button("Replay selected batch"):
+                _run_command(
+                    "Replay selected batch",
+                    [sys.executable, "-m", "pulsecommerce.replay", selected_entry],
+                )
 
 
 st.markdown("### :material/menu: PulseCommerce / Pipeline health")

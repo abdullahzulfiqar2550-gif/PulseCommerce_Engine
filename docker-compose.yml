@@ -1,3 +1,17 @@
+x-application: &application
+  image: pulsecommerce-local
+  pull_policy: never
+  profiles: [demo]
+  env_file: .env
+  environment:
+    DB_HOST: postgres
+    PULSE_DB_PORT: "5432"
+    PULSE_REDIS_HOST: redis
+    PULSE_REDIS_PORT: "6379"
+    PULSE_COMPOSE_DEMO: "1"
+  volumes:
+    - ./data:/app/data
+
 services:
   redis:
     image: redis:7.4-alpine
@@ -29,6 +43,74 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
+
+  schema:
+    <<: *application
+    build: .
+    command: python -m pulsecommerce.init_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    <<: *application
+    command: python -m pulsecommerce.worker
+    depends_on:
+      redis:
+        condition: service_healthy
+      schema:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  scheduler:
+    <<: *application
+    command: python -m pulsecommerce.scheduler
+    depends_on:
+      redis:
+        condition: service_healthy
+      schema:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  dashboard:
+    <<: *application
+    command: python -m streamlit run dashboard/app.py --server.address=0.0.0.0
+    ports:
+      - "127.0.0.1:8502:8501"
+    depends_on:
+      worker:
+        condition: service_started
+
+  metrics:
+    <<: *application
+    command: python -m pulsecommerce.metrics
+    depends_on:
+      worker:
+        condition: service_started
+
+  prometheus:
+    profiles: [demo]
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus-rules.yml:/etc/prometheus/pulse-rules.yml:ro
+    ports:
+      - "127.0.0.1:9091:9090"
+    depends_on:
+      - metrics
+
+  grafana:
+    profiles: [demo]
+    image: grafana/grafana:12.1.1
+    volumes:
+      - ./ops/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./ops/grafana/dashboards/provider.yml:/etc/grafana/provisioning/dashboards/provider.yml:ro
+      - ./ops/grafana/dashboards/pulse.json:/var/lib/grafana/pulse-dashboards/pulse.json:ro
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      - prometheus
+
 
 volumes:
   pulse_streams_pgdata:

@@ -1,0 +1,12 @@
+groups:
+  - name: pulsecommerce
+    rules:
+      - alert: PulseCommerceMetricsUnavailable
+        expr: up{job="pulsecommerce"} == 0
+        for: 30s
+      - alert: PulseCommerceBacklogWithoutWorkers
+        expr: pulse_queue_backlog > 0 and pulse_workers_active == 0
+        for: 30s
+      - alert: PulseCommerceDeadLettersPresent
+        expr: pulse_dlq_entries > 0
+        for: 15s

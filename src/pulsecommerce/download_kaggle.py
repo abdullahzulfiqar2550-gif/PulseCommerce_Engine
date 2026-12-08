@@ -1,7 +1,8 @@
+import shutil
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import kagglehub
-from kagglehub import KaggleDatasetAdapter
 
 from pulsecommerce.config import PROJECT_ROOT
 
@@ -10,14 +11,16 @@ DATASET_FILE = "Ecommerce_2000.csv"
 
 
 def download_csv() -> Path:
-    dataframe = kagglehub.dataset_load(
-        KaggleDatasetAdapter.PANDAS,
-        DATASET,
-        DATASET_FILE,
-    )
+    source = Path(kagglehub.dataset_download(DATASET, path=DATASET_FILE))
     destination = PROJECT_ROOT / "data" / "inbox" / DATASET_FILE
     destination.parent.mkdir(parents=True, exist_ok=True)
-    dataframe.to_csv(destination, index=False)
+    with NamedTemporaryFile(dir=destination.parent, suffix=".tmp", delete=False) as handle:
+        temporary_path = Path(handle.name)
+    try:
+        shutil.copyfile(source, temporary_path)
+        temporary_path.replace(destination)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     return destination
 
 
