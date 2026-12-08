@@ -6,11 +6,11 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from uuid import uuid4
 
-from pulsecommerce.database import persist_batch, register_batch
+from pulsecommerce.step_06_database import persist_batch, register_batch
 from pulsecommerce.config import database_connection
-from pulsecommerce.ingest import _stage_and_enqueue
+from pulsecommerce.step_02_ingest import _stage_and_enqueue
 from pulsecommerce.normalize import normalize_dummyjson
-from pulsecommerce.staging import stage_payload
+from pulsecommerce.step_03_staging import stage_payload
 
 
 def synthetic_payload(first_id: int, size: int) -> bytes:

@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
-from pulsecommerce import download_kaggle, ingest, olist_adapter, staging, woocommerce
+from pulsecommerce import download_kaggle, step_02_ingest as ingest, olist_adapter, step_03_staging as staging, woocommerce
 
 
 class SourcePreservationTests(unittest.TestCase):

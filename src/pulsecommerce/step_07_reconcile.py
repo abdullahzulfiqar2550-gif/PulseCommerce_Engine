@@ -1,11 +1,11 @@
 import logging
 
 from pulsecommerce.config import CLAIM_IDLE_MS, CONSUMER_GROUP, DLQ_STREAM_NAME, STREAM_NAME
-from pulsecommerce.database import mark_batch_error, mark_batch_queued, recoverable_batches
-from pulsecommerce.streams import enqueue_batch, ensure_consumer_group, redis_client
+from pulsecommerce.step_06_database import mark_batch_error, mark_batch_queued, recoverable_batches
+from pulsecommerce.step_04_streams import enqueue_batch, ensure_consumer_group, redis_client
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-LOGGER = logging.getLogger("pulsecommerce.reconcile")
+LOGGER = logging.getLogger("pulsecommerce.step_07_reconcile")
 
 
 def _stream_id(value: str) -> tuple[int, int]:

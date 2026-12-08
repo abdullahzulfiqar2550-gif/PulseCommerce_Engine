@@ -5,8 +5,8 @@ import logging
 import time
 
 from pulsecommerce.config import PROJECT_ROOT, WC_STORE_URL
-from pulsecommerce.ingest import ingest_csv, ingest_dummyjson, ingest_woocommerce
-from pulsecommerce.reconcile import reconcile_pending_batches
+from pulsecommerce.step_02_ingest import ingest_csv, ingest_dummyjson, ingest_woocommerce
+from pulsecommerce.step_07_reconcile import reconcile_pending_batches
 
 LOGGER = logging.getLogger(__name__)
 

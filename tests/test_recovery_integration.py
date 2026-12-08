@@ -13,7 +13,7 @@ from psycopg2 import OperationalError, sql
 from test_source_preservation import woo_order
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from pulsecommerce import benchmark, config, database, ingest, reconcile, replay, staging, streams, worker
+from pulsecommerce import step_09_benchmark as benchmark, config, step_06_database as database, step_02_ingest as ingest, step_07_reconcile as reconcile, step_08_replay as replay, step_03_staging as staging, step_04_streams as streams, step_05_worker as worker
 
 
 @unittest.skipUnless(os.getenv("PULSE_INTEGRATION") == "1", "requires local Redis and PostgreSQL")
@@ -133,7 +133,7 @@ class RecoveryIntegrationTests(unittest.TestCase):
         worker_id = self.schema + "_crash"
         self.addCleanup(self.redis.delete, config.WORKER_HEARTBEAT_PREFIX + worker_id)
         script = (
-            "import sys; from pulsecommerce import streams, worker; "
+            "import sys; from pulsecommerce import step_04_streams as streams, step_05_worker as worker; "
             "streams.STREAM_NAME = worker.STREAM_NAME = sys.argv[1]; "
             "worker.run_worker(sys.argv[2], exit_after_claim=True)"
         )

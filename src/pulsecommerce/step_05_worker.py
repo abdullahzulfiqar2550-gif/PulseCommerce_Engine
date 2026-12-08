@@ -24,7 +24,7 @@ from pulsecommerce.config import (
     WORKER_STOP_PREFIX,
 )
 from pulsecommerce.csv_adapter import normalize_kaggle_csv
-from pulsecommerce.database import (
+from pulsecommerce.step_06_database import (
     mark_batch_error,
     mark_batch_processing,
     persist_batch,
@@ -32,11 +32,11 @@ from pulsecommerce.database import (
 from pulsecommerce.normalize import normalize_dummyjson
 from pulsecommerce.woocommerce import normalize_woocommerce
 from pulsecommerce.olist_adapter import normalize_olist
-from pulsecommerce.staging import read_staged_payload
-from pulsecommerce.streams import ensure_consumer_group, redis_client
+from pulsecommerce.step_03_staging import read_staged_payload
+from pulsecommerce.step_04_streams import ensure_consumer_group, redis_client
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-LOGGER = logging.getLogger("pulsecommerce.worker")
+LOGGER = logging.getLogger("pulsecommerce.step_05_worker")
 
 _REFRESH_LEASE = """
 local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)

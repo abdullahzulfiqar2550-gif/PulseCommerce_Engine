@@ -4,9 +4,9 @@ import argparse
 from pathlib import Path
 
 from pulsecommerce.config import DLQ_STREAM_NAME, database_connection
-from pulsecommerce.ingest import _stage_and_enqueue, ingest_csv
-from pulsecommerce.staging import read_staged_payload
-from pulsecommerce.streams import redis_client
+from pulsecommerce.step_02_ingest import _stage_and_enqueue, ingest_csv
+from pulsecommerce.step_03_staging import read_staged_payload
+from pulsecommerce.step_04_streams import redis_client
 
 
 def replay(dlq_id: str, corrected_csv: Path | None = None) -> str:

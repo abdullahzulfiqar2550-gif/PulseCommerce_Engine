@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pulsecommerce.config import (
     CONSUMER_GROUP, DLQ_STREAM_NAME, STREAM_NAME, WORKER_HEARTBEAT_PREFIX, database_connection,
 )
-from pulsecommerce.streams import redis_client
+from pulsecommerce.step_04_streams import redis_client
 
 LOGGER = logging.getLogger(__name__)
 

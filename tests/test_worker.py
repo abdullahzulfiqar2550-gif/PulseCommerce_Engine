@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from pulsecommerce import worker
+from pulsecommerce import step_05_worker as worker
 from pulsecommerce.config import WORKER_HEARTBEAT_PREFIX, WORKER_STOP_PREFIX
 
 
@@ -17,11 +17,11 @@ class WorkerTests(unittest.TestCase):
         orders = [{"source_order_id": "order-1"}]
 
         with (
-            patch("pulsecommerce.worker.time.perf_counter", return_value=123.45),
-            patch("pulsecommerce.worker.mark_batch_processing"),
-            patch("pulsecommerce.worker.read_staged_payload", return_value=b"{}"),
-            patch("pulsecommerce.worker.normalize_dummyjson", return_value=orders),
-            patch("pulsecommerce.worker.persist_batch", return_value=25.0) as persist,
+            patch("pulsecommerce.step_05_worker.time.perf_counter", return_value=123.45),
+            patch("pulsecommerce.step_05_worker.mark_batch_processing"),
+            patch("pulsecommerce.step_05_worker.read_staged_payload", return_value=b"{}"),
+            patch("pulsecommerce.step_05_worker.normalize_dummyjson", return_value=orders),
+            patch("pulsecommerce.step_05_worker.persist_batch", return_value=25.0) as persist,
         ):
             worker.process_entry(client, "worker-test", "1-0", fields)
 
@@ -40,10 +40,10 @@ class WorkerTests(unittest.TestCase):
         heartbeat_thread = Mock()
 
         with (
-            patch("pulsecommerce.worker.redis_client", return_value=client),
-            patch("pulsecommerce.worker.ensure_consumer_group"),
+            patch("pulsecommerce.step_05_worker.redis_client", return_value=client),
+            patch("pulsecommerce.step_05_worker.ensure_consumer_group"),
             patch(
-                "pulsecommerce.worker.threading.Thread",
+                "pulsecommerce.step_05_worker.threading.Thread",
                 return_value=heartbeat_thread,
             ),
         ):

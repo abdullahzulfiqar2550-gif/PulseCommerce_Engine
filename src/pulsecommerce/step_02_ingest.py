@@ -12,16 +12,16 @@ from pulsecommerce.config import (
     DUMMYJSON_URL, MAX_API_BYTES, MAX_CSV_BYTES, PROJECT_ROOT,
     WC_BOOTSTRAP_HOURS, WC_CONSUMER_KEY, WC_CONSUMER_SECRET, WC_STORE_URL,
 )
-from pulsecommerce.database import (
+from pulsecommerce.step_06_database import (
     batch_exists, load_ingestion_checkpoint, mark_batch_queued, register_batch, save_ingestion_checkpoint,
 )
-from pulsecommerce.staging import stage_payload
-from pulsecommerce.streams import enqueue_batch, ensure_consumer_group, redis_client
+from pulsecommerce.step_03_staging import stage_payload
+from pulsecommerce.step_04_streams import enqueue_batch, ensure_consumer_group, redis_client
 from pulsecommerce.olist_adapter import OLIST_FILES, OLIST_TRANSLATION, build_olist_payload
 from pulsecommerce.woocommerce import fetch_order_pages, validate_endpoint
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-LOGGER = logging.getLogger("pulsecommerce.ingest")
+LOGGER = logging.getLogger("pulsecommerce.step_02_ingest")
 
 
 def _stage_and_enqueue(

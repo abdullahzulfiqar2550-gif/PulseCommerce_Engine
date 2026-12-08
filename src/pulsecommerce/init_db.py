@@ -1,4 +1,4 @@
-from pulsecommerce.database import initialize_schema
+from pulsecommerce.step_06_database import initialize_schema
 
 
 if __name__ == "__main__":

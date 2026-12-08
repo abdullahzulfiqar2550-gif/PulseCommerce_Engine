@@ -29,7 +29,7 @@ from pulsecommerce.config import (
     database_connection,
     staging_path,
 )
-from pulsecommerce.streams import redis_client
+from pulsecommerce.step_04_streams import redis_client
 
 st.set_page_config(
     page_title="PulseCommerce | Pipeline health",
@@ -132,7 +132,7 @@ def _launch_worker() -> tuple[str, Path]:
             [
                 sys.executable,
                 "-m",
-                "pulsecommerce.worker",
+                "pulsecommerce.step_05_worker",
                 "--worker-id",
                 worker_id,
             ],
@@ -505,9 +505,70 @@ def _render_alerts(
         st.caption("Dashboard checks only; no external alert notifications are configured.")
 
 
+def render_pipeline_study(data: dict[str, Any] | None) -> None:
+    st.header("Follow a batch")
+    st.caption("Choose a recent batch to connect each pipeline step with its recorded state.")
+
+    columns = st.columns(3, gap="small")
+    stages = (
+        ("Pull orders", "A scheduled HTTPS request or a local CSV supplies a batch.",
+         "step_01_scheduler.py  /  step_02_ingest.py"),
+        ("Stage and queue", "Save the input with a checksum. Publish its reference with XADD.",
+         "step_03_staging.py  /  step_04_streams.py"),
+        ("Process and commit", "A worker pulls the entry and acknowledges it after PostgreSQL commits.",
+         "step_05_worker.py  /  step_06_database.py"),
+    )
+    for column, (title, explanation, files) in zip(columns, stages):
+        with column.container(border=True):
+            st.markdown(f"**{title}**")
+            st.write(explanation)
+            st.caption(files)
+
+    if data is not None:
+        batches = data["recent_batches"]
+        if batches.empty:
+            st.info("No batch records yet. Queue a synthetic burst under Pipeline controls to follow one here.")
+        else:
+            options = batches.set_index("Batch ID")
+            selected = st.selectbox(
+                "Batch", options=options.index.tolist(), key="study_batch",
+                format_func=lambda batch_id: f"{options.at[batch_id, 'Source']} / {batch_id[:8]}",
+            )
+            batch = options.loc[selected]
+            status = batch["Status"]
+            meaning = {
+                "pending": ("Pending publication", "The batch is registered. Queue publication may still be in progress."),
+                "queued": ("Queued", "The producer recorded publication to Redis."),
+                "processing": ("Processing", "A worker started reading and processing this batch."),
+                "done": ("Committed", "PostgreSQL committed this batch. A lost acknowledgement can cause Redis to redeliver it."),
+                "failed": ("Retry pending", "Processing failed. A worker can claim the entry again after it becomes idle."),
+                "dead_letter": ("Dead letter", "The batch reached the dead-letter queue and can be inspected or replayed."),
+            }
+            label, detail = meaning.get(status, (str(status), ""))
+            st.markdown(f"**{label}**")
+            st.write(detail)
+            created, attempts, worker = st.columns(3, gap="small")
+            created.metric("Registered", pd.Timestamp(batch["Created"]).strftime("%H:%M:%S %Z"))
+            attempts.metric("Attempts", int(batch["Attempts"]))
+            worker.metric("Last worker", batch["Worker"] or "Unassigned")
+            if pd.notna(batch["Completed"]):
+                st.caption(f"Database completion recorded at {batch['Completed']}.")
+            if batch["Error"]:
+                st.warning(str(batch["Error"]))
+
+    with st.expander("How retries and replay work"):
+        st.markdown(
+            "- **Worker stops:** Redis keeps delivered work pending. Another worker can reclaim it after the lease expires.\n"
+            "- **Commit succeeds before acknowledgement:** PostgreSQL records completion. A duplicate delivery can be acknowledged safely.\n"
+            "- **Queue entry disappears:** Reconciliation can restore an unfinished batch using its saved file reference.\n"
+            "- **Invalid input keeps failing:** The batch moves to the dead-letter stream. Replay creates a new batch."
+        )
+
+
 @st.fragment(run_every=f"{REFRESH_INTERVAL_SECONDS}s")
 def render_pipeline_monitor() -> None:
     data = _load_or_report()
+    render_pipeline_study(data)
     if data is None:
         return
 
@@ -778,7 +839,7 @@ def render_pipeline_controls() -> None:
         ):
             _run_command(
                 "Ingest Kaggle CSV",
-                [sys.executable, "-m", "pulsecommerce.ingest"],
+                [sys.executable, "-m", "pulsecommerce.step_02_ingest"],
                 timeout_seconds=300,
             )
         if ingest_columns[2].button(
@@ -787,7 +848,7 @@ def render_pipeline_controls() -> None:
         ):
             _run_command(
                 "Ingest DummyJSON",
-                [sys.executable, "-m", "pulsecommerce.ingest", "--dummyjson"],
+                [sys.executable, "-m", "pulsecommerce.step_02_ingest", "--dummyjson"],
                 timeout_seconds=180,
             )
 
@@ -799,7 +860,7 @@ def render_pipeline_controls() -> None:
         ):
             _run_command(
                 "Import WooCommerce orders",
-                [sys.executable, "-m", "pulsecommerce.ingest", "--woocommerce"],
+                [sys.executable, "-m", "pulsecommerce.step_02_ingest", "--woocommerce"],
                 timeout_seconds=300,
             )
 
@@ -812,21 +873,21 @@ def render_pipeline_controls() -> None:
         ):
             _run_command(
                 "Ingest Olist CSVs",
-                [sys.executable, "-m", "pulsecommerce.ingest", "--olist"],
+                [sys.executable, "-m", "pulsecommerce.step_02_ingest", "--olist"],
                 timeout_seconds=300,
             )
         if reconcile.button("Reconcile pending batches", use_container_width=True):
             _run_command(
                 "Reconcile pending batches",
-                [sys.executable, "-m", "pulsecommerce.reconcile"],
+                [sys.executable, "-m", "pulsecommerce.step_07_reconcile"],
             )
 
         st.markdown("**Demo and replay**")
         burst, poison = st.columns(2)
         if burst.button("Queue 8 synthetic batches", use_container_width=True):
-            _run_command("Queue demo burst", [sys.executable, "-m", "pulsecommerce.benchmark", "--demo", "burst"])
+            _run_command("Queue demo burst", [sys.executable, "-m", "pulsecommerce.step_09_benchmark", "--demo", "burst"])
         if poison.button("Queue malformed batch", use_container_width=True):
-            _run_command("Queue malformed batch", [sys.executable, "-m", "pulsecommerce.benchmark", "--demo", "poison"])
+            _run_command("Queue malformed batch", [sys.executable, "-m", "pulsecommerce.step_09_benchmark", "--demo", "poison"])
 
         try:
             with redis_client() as client:
@@ -843,11 +904,11 @@ def render_pipeline_controls() -> None:
             if st.button("Replay selected batch"):
                 _run_command(
                     "Replay selected batch",
-                    [sys.executable, "-m", "pulsecommerce.replay", selected_entry],
+                    [sys.executable, "-m", "pulsecommerce.step_08_replay", selected_entry],
                 )
 
 
-st.markdown("### :material/menu: PulseCommerce / Pipeline health")
+st.title("PulseCommerce")
 st.caption("Live Redis Streams and PostgreSQL monitor · refreshes every 5 seconds")
 render_pipeline_monitor()
 render_pipeline_controls()

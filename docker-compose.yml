@@ -54,7 +54,7 @@ services:
 
   worker:
     <<: *application
-    command: python -m pulsecommerce.worker
+    command: python -m pulsecommerce.step_05_worker
     depends_on:
       redis:
         condition: service_healthy
@@ -64,7 +64,7 @@ services:
 
   scheduler:
     <<: *application
-    command: python -m pulsecommerce.scheduler
+    command: python -m pulsecommerce.step_01_scheduler
     depends_on:
       redis:
         condition: service_healthy
