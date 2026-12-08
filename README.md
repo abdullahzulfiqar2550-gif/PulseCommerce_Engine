@@ -19,7 +19,7 @@ The queue buffers bursts; it does not make PostgreSQL infinitely fast. The 10,00
 - **Staging:** source bytes are written to a temporary file, flushed, and atomically renamed before a batch is queued.
 - **Persistence:** PostgreSQL stores order headers and items separately; `(source, source_order_id)` and `(order_id, source_line_id)` enforce idempotency.
 - **Scaling:** multiple worker processes share a Redis consumer group. This distributes processing work; it does not physically shard PostgreSQL.
-- **Dashboard:** `dashboard/app.py` reads the Streams pipeline's PostgreSQL and Redis metrics, refreshes live data every five seconds, and shows orders, batch states, workers, and dead-letter entries.
+- **Dashboard:** `dashboard/app.py` provides a light pipeline-health monitor with live worker heartbeats, Redis queue depth, batches per minute, per-worker throughput, processing-time p95, and DLQ/replay checks. The Pipeline controls panel can start/stop local services and workers, initialize the schema, download/ingest supported sources, and reconcile pending batches.
 
 No WooCommerce credentials, RabbitMQ, WebSocket bridge, or database-sharding setup is required for the initial implementation.
 
@@ -71,30 +71,23 @@ Prerequisites: Python 3.11+, Docker Desktop running, and Git.
 
    The Olist adapter joins `olist_orders_dataset.csv`, `olist_customers_dataset.csv`, `olist_order_items_dataset.csv`, `olist_products_dataset.csv`, and the optional category translation CSV from `data`. It creates one order with one or more items per Olist order, uses `BRL` currency, and stages the joined JSON payload before queue publication.
 
-5. In separate PowerShell terminals, run one or more workers. Set `PYTHONPATH` in each terminal:
-
-   ```powershell
-   $env:PYTHONPATH = "$PWD\src"
-   python -m pulsecommerce.worker --worker-id worker-1
-   ```
-
-   Use distinct consumer IDs such as `worker-2`, `worker-3`, and `worker-4` to scale the group. Workers acknowledge only after the PostgreSQL transaction commits. Idle pending messages are reclaimed after `CLAIM_IDLE_MS`; failures are retried and moved to `pulse:orders:dlq` after `MAX_DELIVERIES`.
-
-6. Reconcile batches left pending if the ingestor stopped between staging and queue publication:
-
-   ```powershell
-   $env:PYTHONPATH = "$PWD\src"
-   python -m pulsecommerce.reconcile
-   ```
-
-7. Start the live dashboard:
+5. Start the dashboard and use its **Pipeline controls** expander to start/stop the pipeline, run ingestion actions, and reconcile pending batches:
 
    ```powershell
    $env:PYTHONPATH = "$PWD\src"
    python -m streamlit run dashboard/app.py
    ```
 
-   The dashboard refreshes every five seconds. Its sidebar shows the worker and ingestion commands; run workers in separate terminals. The optional CSV explorer previews local files but does not ingest them.
+   The controls run fixed Python/Docker commands (not arbitrary shell input). UI-started workers run detached and write logs to `data\logs`. Stop requests are handled gracefully by workers. To run additional workers manually, use distinct consumer IDs such as `worker-2`, `worker-3`, and `worker-4`; workers acknowledge only after the PostgreSQL transaction commits. Idle pending messages are reclaimed after `CLAIM_IDLE_MS`; failures are retried and moved to `pulse:orders:dlq` after `MAX_DELIVERIES`.
+
+6. If preferred, use the manual reconciliation command for batches left pending if the ingestor stopped between staging and queue publication:
+
+   ```powershell
+   $env:PYTHONPATH = "$PWD\src"
+   python -m pulsecommerce.reconcile
+   ```
+
+   The dashboard refreshes live metrics every five seconds. Workers publish Redis heartbeats every five seconds; a heartbeat expires after 20 seconds without updates. The light theme is configured in `.streamlit/config.toml` and takes effect when Streamlit starts.
 
 ## Configuration and data safety
 

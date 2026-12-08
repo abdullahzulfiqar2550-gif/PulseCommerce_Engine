@@ -24,6 +24,10 @@ CONSUMER_GROUP = "pulse-transformers"
 MAX_DELIVERIES = int(os.getenv("MAX_DELIVERIES", "3"))
 CLAIM_IDLE_MS = int(os.getenv("CLAIM_IDLE_MS", "30000"))
 MAX_CSV_BYTES = int(os.getenv("MAX_CSV_BYTES", str(20 * 1024 * 1024)))
+WORKER_HEARTBEAT_PREFIX = "pulse:workers:heartbeat:"
+WORKER_HEARTBEAT_INTERVAL_SECONDS = 5
+WORKER_HEARTBEAT_TTL_SECONDS = 20
+WORKER_STOP_PREFIX = "pulse:workers:stop:"
 
 
 def staging_path(relative_path: str) -> Path:

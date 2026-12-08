@@ -1,6 +1,7 @@
 import argparse
 import logging
 import socket
+import threading
 import time
 
 from redis import Redis
@@ -11,6 +12,10 @@ from pulsecommerce.config import (
     DLQ_STREAM_NAME,
     MAX_DELIVERIES,
     STREAM_NAME,
+    WORKER_HEARTBEAT_INTERVAL_SECONDS,
+    WORKER_HEARTBEAT_PREFIX,
+    WORKER_HEARTBEAT_TTL_SECONDS,
+    WORKER_STOP_PREFIX,
 )
 from pulsecommerce.csv_adapter import normalize_kaggle_csv
 from pulsecommerce.database import (
@@ -45,14 +50,19 @@ def process_entry(
         orders = normalize_olist(raw_payload)
     else:
         raise ValueError("Unsupported source: " + fields["source"])
-    duration_ms = (time.perf_counter() - started_at) * 1000
-    persist_batch(batch_id, fields["checksum"], worker_id, orders, duration_ms)
+    processing_time_ms = persist_batch(
+        batch_id,
+        fields["checksum"],
+        worker_id,
+        orders,
+        started_at,
+    )
     client.xack(STREAM_NAME, CONSUMER_GROUP, entry_id)
     LOGGER.info(
         "Committed batch %s with %s orders in %.2f ms",
         batch_id,
         len(orders),
-        duration_ms,
+        processing_time_ms,
     )
 
 
@@ -127,28 +137,63 @@ def _reclaim_pending(client: Redis, worker_id: str) -> None:
         _handle_entry(client, worker_id, entry_id, fields)
 
 
+def _write_worker_heartbeat(
+    client: Redis,
+    worker_id: str,
+    stop_event: threading.Event,
+) -> None:
+    heartbeat_key = WORKER_HEARTBEAT_PREFIX + worker_id
+    while not stop_event.is_set():
+        client.set(
+            heartbeat_key,
+            str(time.time()),
+            ex=WORKER_HEARTBEAT_TTL_SECONDS,
+        )
+        stop_event.wait(WORKER_HEARTBEAT_INTERVAL_SECONDS)
+
+
 def run_worker(worker_id: str) -> None:
     client = redis_client()
     ensure_consumer_group(client)
     LOGGER.info("Worker %s consuming %s", worker_id, STREAM_NAME)
 
-    last_claim = 0.0
-    while True:
-        now = time.monotonic()
-        if now - last_claim >= max(CLAIM_IDLE_MS / 1000, 1):
-            _reclaim_pending(client, worker_id)
-            last_claim = now
+    heartbeat_key = WORKER_HEARTBEAT_PREFIX + worker_id
+    stop_key = WORKER_STOP_PREFIX + worker_id
+    stop_heartbeat = threading.Event()
+    heartbeat_thread = threading.Thread(
+        target=_write_worker_heartbeat,
+        args=(client, worker_id, stop_heartbeat),
+        name="worker-heartbeat-" + worker_id,
+        daemon=True,
+    )
+    heartbeat_thread.start()
 
-        messages = client.xreadgroup(
-            CONSUMER_GROUP,
-            worker_id,
-            {STREAM_NAME: ">"},
-            count=1,
-            block=2000,
-        )
-        for _, entries in messages:
-            for entry_id, fields in entries:
-                _handle_entry(client, worker_id, entry_id, fields)
+    try:
+        last_claim = 0.0
+        while True:
+            if client.get(stop_key):
+                LOGGER.info("Worker %s received a stop request", worker_id)
+                break
+
+            now = time.monotonic()
+            if now - last_claim >= max(CLAIM_IDLE_MS / 1000, 1):
+                _reclaim_pending(client, worker_id)
+                last_claim = now
+
+            messages = client.xreadgroup(
+                CONSUMER_GROUP,
+                worker_id,
+                {STREAM_NAME: ">"},
+                count=1,
+                block=2000,
+            )
+            for _, entries in messages:
+                for entry_id, fields in entries:
+                    _handle_entry(client, worker_id, entry_id, fields)
+    finally:
+        stop_heartbeat.set()
+        heartbeat_thread.join(timeout=WORKER_HEARTBEAT_INTERVAL_SECONDS + 1)
+        client.delete(heartbeat_key, stop_key)
 
 
 if __name__ == "__main__":

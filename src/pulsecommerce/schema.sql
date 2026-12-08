@@ -64,3 +64,5 @@ CREATE INDEX IF NOT EXISTS idx_orders_time
     ON orders(order_time_utc);
 CREATE INDEX IF NOT EXISTS idx_orders_source
     ON orders(source);
+CREATE INDEX IF NOT EXISTS idx_pipeline_metrics_recorded
+    ON pipeline_metrics(recorded_at);

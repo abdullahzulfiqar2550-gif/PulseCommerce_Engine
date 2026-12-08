@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 from pulsecommerce.config import database_connection
@@ -37,8 +38,8 @@ def persist_batch(
     checksum: str,
     worker_id: str,
     orders: list[dict[str, Any]],
-    processing_time_ms: float,
-) -> None:
+    started_at: float,
+) -> float:
     with database_connection() as connection:
         with connection.cursor() as cursor:
             for order in orders:
@@ -99,6 +100,7 @@ def persist_batch(
                 """,
                 (worker_id, batch_id),
             )
+            processing_time_ms = (perf_counter() - started_at) * 1000
             cursor.execute(
                 """
                 INSERT INTO pipeline_metrics
@@ -107,6 +109,7 @@ def persist_batch(
                 """,
                 (batch_id, worker_id, len(orders), processing_time_ms),
             )
+    return processing_time_ms
 
 
 def mark_batch_queued(batch_id: str, entry_id: str) -> None:
