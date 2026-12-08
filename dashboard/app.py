@@ -890,18 +890,21 @@ def render_pipeline_controls() -> None:
             _run_command("Queue malformed batch", [sys.executable, "-m", "pulsecommerce.step_09_benchmark", "--demo", "poison"])
 
         try:
-            with redis_client() as client:
-                dead_letters = client.xrevrange(DLQ_STREAM_NAME, count=20)
-        except RedisError:
-            dead_letters = []
-        if dead_letters:
-            dlq_ids = {entry_id: fields.get("batch_id", "") for entry_id, fields in dead_letters}
+            dead_letters = load_monitor_data()["dead_letter_rows"]
+        except (RedisError, psycopg2.Error):
+            dead_letters = pd.DataFrame()
+
+        if not dead_letters.empty:
+            entries = dead_letters.set_index("Stream ID")
             selected_entry = st.selectbox(
                 "Dead-letter entry",
-                options=list(dlq_ids),
-                format_func=lambda entry_id: f"{entry_id} / {dlq_ids[entry_id]}",
+                options=entries.index.tolist(),
+                format_func=lambda entry_id: f"{entry_id} / {entries.at[entry_id, 'Batch ID']}",
             )
-            if st.button("Replay selected batch"):
+            payload_missing = entries.at[selected_entry, "Payload file"] != "Available"
+            if payload_missing:
+                st.warning("The staged file is missing. Restore it or re-import the source to process the data again.")
+            if st.button("Replay selected batch", disabled=payload_missing):
                 _run_command(
                     "Replay selected batch",
                     [sys.executable, "-m", "pulsecommerce.step_08_replay", selected_entry],

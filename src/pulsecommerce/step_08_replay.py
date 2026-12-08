@@ -28,7 +28,13 @@ def replay(dlq_id: str, corrected_csv: Path | None = None) -> str:
         if source != "kaggle_csv":
             raise ValueError("A corrected CSV can only replace a Kaggle CSV payload")
         return ingest_csv(corrected_csv, source_ref='replay:' + dlq_id)
-    payload = read_staged_payload(staged_path, checksum)
+    try:
+        payload = read_staged_payload(staged_path, checksum)
+    except FileNotFoundError as error:
+        remedy = "Restore the original staged file or re-import the source."
+        if source == "kaggle_csv":
+            remedy += " To replay with a replacement file, pass --corrected-csv."
+        raise ValueError(f"Staged payload is missing for batch {batch_id}. {remedy}") from error
     return _stage_and_enqueue(source, "replay:" + dlq_id, payload, Path(staged_path).suffix, rows)
 
 
@@ -37,4 +43,7 @@ if __name__ == "__main__":
     parser.add_argument("dlq_id")
     parser.add_argument("--corrected-csv", type=Path)
     args = parser.parse_args()
-    print(replay(args.dlq_id, args.corrected_csv))
+    try:
+        print(replay(args.dlq_id, args.corrected_csv))
+    except (ValueError, FileNotFoundError) as error:
+        parser.exit(1, f"Replay failed: {error}\n")
