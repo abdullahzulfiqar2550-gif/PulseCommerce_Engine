@@ -1,12 +1,13 @@
 # PulseCommerce Engine - Dependencies
 # Install: pip install -r requirements.txt
 
-redis
-psycopg2-binary
-pandas
-fastapi
-uvicorn
-requests
-pydantic
-python-dotenv
-streamlit
+redis>=5.0
+psycopg2-binary>=2.9.9
+pandas>=2.0
+fastapi>=0.110
+uvicorn>=0.27
+requests>=2.31
+pydantic>=2.6
+python-dotenv>=1.0
+streamlit>=1.57
+kagglehub[pandas-datasets]>=0.4.1

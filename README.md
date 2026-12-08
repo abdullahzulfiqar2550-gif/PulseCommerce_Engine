@@ -1,270 +1,114 @@
 # PulseCommerce Engine
 
-**Distributed Real-Time Order Processing Pipeline for E-Commerce Flash Sales**
+PulseCommerce is a student project demonstrating recoverable asynchronous order ingestion. The implementation follows:
 
-Student: Muhammad Abdullah (2025-ai-348)
-
----
-
-## What This Project Does
-
-During flash sales (like Daraz 11.11), thousands of orders come at once. If you save each order directly to the database, the system crashes. This project solves that problem using a **queue-based pipeline**:
-
-```
-PRODUCER  -->  REDIS QUEUE  -->  WORKERS (1-4)  -->  POSTGRESQL DATABASE
-(generates      (holds orders    (pick up and        (saves orders
- orders)         in FIFO line)    compete for work)   permanently)
+```text
+DummyJSON carts / Kaggle CSV
+        -> immutable raw staging
+        -> Redis Streams consumer group
+        -> bounded worker processes
+        -> idempotent PostgreSQL persistence
 ```
 
-**6 Pipeline Stages:**
-1. **INGEST** - Producer reads from DummyJSON Live API + Kaggle CSV (118K orders)
-2. **STAGING** - Raw data saved to staging_inbox/ folder (audit trail)
-3. **QUEUE** - Orders pushed into Redis FIFO queue (RPUSH)
-4. **WORKERS** - 1-4 workers compete for orders (BLPOP) with in-flight lease
-5. **DLQ** - Bad orders (negative price) quarantined to Dead-Letter Queue
-6. **DATABASE** - Valid orders saved to PostgreSQL (ON CONFLICT DO NOTHING)
+The queue buffers bursts; it does not make PostgreSQL infinitely fast. The 10,000-orders/second figure is a synthetic benchmark target, not a measured result or a laptop throughput guarantee. Delivery is at-least-once, with database uniqueness constraints making replay safe.
 
----
+## Architecture choices
 
-## Project Structure
+- **Queue:** Redis Streams, explicit acknowledgements, pending-entry recovery, and a dead-letter stream.
+- **Sources:** DummyJSON carts (no API key) and the recommended Kaggle order CSV. DummyJSON carts are sample cart data, not completed real-world sales.
+- **Staging:** source bytes are written to a temporary file, flushed, and atomically renamed before a batch is queued.
+- **Persistence:** PostgreSQL stores order headers and items separately; `(source, source_order_id)` and `(order_id, source_line_id)` enforce idempotency.
+- **Scaling:** multiple worker processes share a Redis consumer group. This distributes processing work; it does not physically shard PostgreSQL.
+- **Dashboard:** `dashboard/app.py` reads the Streams pipeline's PostgreSQL and Redis metrics, refreshes live data every five seconds, and shows orders, batch states, workers, and dead-letter entries.
 
-```
-PulseCommerce_Engine/
-|-- docker-compose.yml          # Starts Redis + PostgreSQL in Docker
-|-- requirements.txt            # Python packages needed
-|-- .env                        # Environment variables (not in git)
-|-- README.md                   # This file
-|-- postman_collection.json     # Import into Postman for API testing
-|-- data/                       # Kaggle CSV files (7 files)
-|   |-- olist_orders_dataset.csv
-|   |-- olist_order_payments_dataset.csv
-|   |-- olist_customers_dataset.csv
-|   |-- olist_order_items_dataset.csv
-|   |-- olist_products_dataset.csv
-|   |-- olist_sellers_dataset.csv
-|   |-- product_category_name_translation.csv
-|-- staging_inbox/              # Raw order files land here (audit trail)
-|-- dead_letter/                # Corrupt orders quarantined here
-|-- src/
-|   |-- init_db.py              # Creates database tables (run once)
-|   |-- producer.py             # Generates orders -> pushes to Redis
-|   |-- worker.py               # Pulls from Redis -> saves to PostgreSQL
-|   |-- api.py                  # Postman API -> pushes to Redis
-|-- dashboard/
-|   |-- app.py                  # Streamlit live dashboard
-```
+No WooCommerce credentials, RabbitMQ, WebSocket bridge, or database-sharding setup is required for the initial implementation.
 
----
+## Run locally (Windows / PowerShell)
 
-## Tech Stack
+Prerequisites: Python 3.11+, Docker Desktop running, and Git.
 
-| Tool           | Purpose                             |
-|----------------|-------------------------------------|
-| Python         | Main programming language           |
-| Redis 7        | In-memory FIFO message queue        |
-| PostgreSQL 16  | Relational database (ACID)          |
-| FastAPI        | REST API for Postman webhook        |
-| Pandas         | Merge 7 Kaggle CSV files            |
-| Docker Compose | Run Redis + PostgreSQL containers   |
-| Streamlit      | Real-time interactive dashboard     |
+1. Create a local environment file if you do not already have one, then set a private password:
 
----
+   ```powershell
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   notepad .env
+   ```
 
-## Data Sources
+2. Start the storage services and install Python dependencies:
 
-| Source | Type | Description |
-|--------|------|-------------|
-| **DummyJSON API** | Live REST API | Free API returning real products (194 items) with name, price, brand, category, rating, stock. No API key needed. |
-| **Kaggle CSV** | Batch Data | Olist Brazilian E-Commerce dataset — 7 CSV files merged into 118,431 orders with payments, customers, items, products, sellers, categories. |
-| **Postman API** | Manual Input | FastAPI endpoint accepting POST /order from Postman. |
+   ```powershell
+   docker compose up -d
+   python -m pip install -r requirements.txt
+   ```
 
-All prices are in **USD**.
+3. Initialize the additive database schema:
 
----
+   ```powershell
+   $env:PYTHONPATH = "$PWD\src"
+   python -m pulsecommerce.init_db
+   ```
 
-## Database Schema (18 Columns)
+4. Download the optional Kaggle CSV and enqueue it:
 
-```sql
-CREATE TABLE ecommerce_orders (
-    order_id            VARCHAR(50) PRIMARY KEY,
-    customer_name       VARCHAR(100),
-    product_name        VARCHAR(200),
-    product_category    VARCHAR(100),
-    brand               VARCHAR(100),
-    unit_price          FLOAT,
-    shipping_cost       FLOAT,
-    total_amount        FLOAT,
-    currency            VARCHAR(10) DEFAULT 'USD',
-    items_count         INT,
-    product_weight_g    FLOAT,
-    payment_method      VARCHAR(50),
-    rating              FLOAT,
-    stock               INT,
-    status              VARCHAR(50),
-    processed_by_worker VARCHAR(50),
-    source              VARCHAR(50),
-    created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-```
+   ```powershell
+   python -m pulsecommerce.download_kaggle
+   python -m pulsecommerce.ingest
+   ```
 
----
+   KaggleHub reads the public dataset `akshayshirol/e-commerce-customer-order-dataset`, file `Ecommerce_2000.csv`, and saves it under `data\inbox`. If authentication is required, create a token at <https://www.kaggle.com/settings/api> and keep it outside the repository. KaggleHub can read it from `%USERPROFILE%\.kaggle\access_token` or the `KAGGLE_API_TOKEN` environment variable; never commit or share the token. The CSV is staged unchanged before the worker parses it.
 
-## How to Run (Step by Step)
+   To ingest a DummyJSON batch instead:
 
-### Prerequisites
-- Docker Desktop installed and running
-- Python 3.11+ with pip
-- Postman (for API testing)
+   ```powershell
+   python -m pulsecommerce.ingest --dummyjson
+   ```
 
-### Step 1: Start Docker Containers
-```
-docker compose up -d
-```
-This starts Redis (port 6379) and PostgreSQL (port 5433).
+   To join and ingest the local Olist dataset:
 
-### Step 2: Install Python Packages
-```
-pip install -r requirements.txt
-```
+   ```powershell
+   python -m pulsecommerce.ingest --olist
+   ```
 
-### Step 3: Create Database Tables (one time only)
-```
-python src/init_db.py
-```
+5. In separate PowerShell terminals, run one or more workers. Set `PYTHONPATH` in each terminal:
 
-### Step 4: Start the Dashboard
-```
-streamlit run dashboard/app.py
-```
-Opens at http://localhost:8501 — Dashboard has Start/Stop buttons for all workers and producer.
+   ```powershell
+   $env:PYTHONPATH = "$PWD\src"
+   python -m pulsecommerce.worker --worker-id worker-1
+   ```
 
-### Step 5: Start Producer and Workers
+   Use distinct consumer IDs such as `worker-2`, `worker-3`, and `worker-4` to scale the group. Workers acknowledge only after the PostgreSQL transaction commits. Idle pending messages are reclaimed after `CLAIM_IDLE_MS`; failures are retried and moved to `pulse:orders:dlq` after `MAX_DELIVERIES`.
 
-**Option A: Use Dashboard Buttons (Recommended)**
-- Click "Start Worker-1" through "Start Worker-4" in the dashboard
-- Click "Start Producer" to begin generating orders
+6. Reconcile batches left pending if the ingestor stopped between staging and queue publication:
 
-**Option B: Use Terminal (Manual)**
-```
-# Terminal 1 - Producer
-python src/producer.py
+   ```powershell
+   $env:PYTHONPATH = "$PWD\src"
+   python -m pulsecommerce.reconcile
+   ```
 
-# Terminal 2-5 - Workers (open 4 terminals)
-python src/worker.py 1
-python src/worker.py 2
-python src/worker.py 3
-python src/worker.py 4
-```
+7. Start the live dashboard:
 
-### Step 6: Simulate Flash Sale
-- In the dashboard, click **"Burst: 8 Orders (Flash Sale)"** to inject 8 orders at once
-- Watch workers compete to process them in real-time
+   ```powershell
+   $env:PYTHONPATH = "$PWD\src"
+   python -m streamlit run dashboard/app.py
+   ```
 
-### Step 7: Test Dead-Letter Queue
-- Click **"Send Bad Order (DLQ Test)"** in the dashboard
-- Worker will quarantine it to the Dead-Letter Queue
-- DLQ count will increase in the Live Metrics
+   The dashboard refreshes every five seconds. Its sidebar shows the worker and ingestion commands; run workers in separate terminals. The optional CSV explorer previews local files but does not ingest them.
 
-### Step 8: Test with Postman
-- Start the API server: `python src/api.py`
-- Import `postman_collection.json` into Postman
-- Send POST request to `http://localhost:8000/order`:
-```json
-{
-    "customer_name": "Bilal Ahmed",
-    "product_name": "Samsung Galaxy S24",
-    "product_category": "smartphones",
-    "brand": "Samsung",
-    "unit_price": 899.99,
-    "shipping_cost": 12.50,
-    "total_amount": 912.49,
-    "items_count": 1,
-    "product_weight_g": 234.0,
-    "payment_method": "Credit Card",
-    "rating": 4.8,
-    "stock": 50
-}
-```
+## Configuration and data safety
 
----
+- `.env.example` contains local development settings. Keep `.env`, Kaggle credentials, and real commerce data out of Git.
+- Compose binds Redis and PostgreSQL to localhost only, enables Redis AOF (`appendfsync everysec`), and gives the Streams pipeline a PostgreSQL volume separate from the earlier prototype. Host ports `6380` and `5434` let both stacks run without sharing database files.
+- Staged files live under `data\staging\raw`; the folder is ignored by Git. Do not use private customer exports for demonstrations.
+- CSV file size defaults to 20 MiB (`MAX_CSV_BYTES`). The CSV adapter validates the documented order columns and uses pseudonymous customer IDs. Currency defaults to USD because the selected dataset does not define a currency column.
+- Raw staging plus database idempotency and queue recovery provide recoverable at-least-once processing, not an absolute zero-data-loss or exactly-once guarantee.
 
-## How Each File Works
+## Development status
 
-### producer.py
-1. Connects to Redis queue
-2. Loads 7 Kaggle CSV files and merges them (118,431 rows)
-3. Alternates between DummyJSON Live API (odd orders) and Kaggle CSV (even orders)
-4. 5% chance: injects bad order (negative price) for DLQ testing
-5. Saves raw order to staging_inbox/ as audit file
-6. Pushes order JSON into Redis queue using RPUSH
-7. Waits 2 seconds, then repeats
+The first vertical slice now covers schema initialization, DummyJSON and Kaggle CSV ingestion, immutable staging, Redis Streams, retry/DLQ handling, pending-batch reconciliation, idempotent order/item writes, and a live Streamlit dashboard. Prometheus/Grafana metrics and controlled load/failure demonstrations remain follow-up milestones. Performance claims should only be reported after measured runs.
 
-### worker.py (run 1-4 instances)
-1. On startup, checks for crashed in-flight orders and recovers them
-2. Sends heartbeat to Redis every 10 seconds
-3. Uses BLPOP to wait for orders in Redis queue
-4. Sets in-flight lease (crash recovery)
-5. If price <= 0: sends to Dead-Letter Queue + saves JSON file
-6. If price > 0: inserts into PostgreSQL with ON CONFLICT DO NOTHING
-7. Logs processing time to pipeline_metrics table
-8. Deletes in-flight lease after successful save
+Focused local tests:
 
-### api.py
-1. FastAPI server running on port 8000
-2. POST /order receives JSON from Postman
-3. Generates unique order_id (POST-XXXXXXXX)
-4. Pushes the order into the same Redis queue
-5. Worker picks it up automatically
-
-### dashboard/app.py
-1. Streamlit dashboard on port 8501
-2. Shows 6 pipeline stages
-3. Start/Stop buttons for 4 workers + producer
-4. Flash Sale Burst button (8 orders at once)
-5. Send Bad Order button (DLQ test)
-6. Live metrics: orders, revenue, queue, DLQ, speed
-7. Charts: Orders by Source + Orders by Category
-8. Recent Orders table (16 visible columns)
-9. Worker Performance table
-10. Kaggle Dataset Explorer (9 CSV files)
-11. Auto-refreshes every 3 seconds
-
----
-
-## Key Concepts for Viva
-
-| Concept | Explanation |
-|---------|-------------|
-| FIFO Queue | First In, First Out — orders processed in order they arrive |
-| RPUSH / BLPOP | Redis commands to add (right) and remove (left-blocking) from queue |
-| In-Flight Lease | Redis key that tracks which order a worker is processing; if worker crashes, order is recovered |
-| Dead-Letter Queue | Separate queue for bad/corrupt orders that failed validation |
-| ON CONFLICT DO NOTHING | PostgreSQL prevents duplicate inserts (idempotent) |
-| Competing Consumers | Multiple workers pulling from same queue — load balancing |
-| Staging Inbox | Raw files saved before processing — audit trail for replay |
-| Pipeline Metrics | Processing time logged per order for performance monitoring |
-| Flash Sale Burst | Simulates sudden spike of orders to test pipeline under load |
-
----
-
-## Checking Results
-
-**Check database rows:**
-```
-docker exec -it pulse_postgres psql -U pulse_admin -d pulsecommerce_db -c "SELECT COUNT(*) FROM ecommerce_orders;"
-```
-
-**Check Dead-Letter Queue count:**
-```
-docker exec -it pulse_redis redis-cli GET dlq_count
-```
-
-**Check queue length:**
-```
-docker exec -it pulse_redis redis-cli LLEN orders_queue
-```
-
-**Open Dashboard:**
-```
-streamlit run dashboard/app.py
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+python -m unittest discover -s tests -v
 ```
