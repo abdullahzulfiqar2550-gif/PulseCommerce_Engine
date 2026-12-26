@@ -14,6 +14,11 @@ import psycopg2
 import streamlit as st
 from redis.exceptions import RedisError
 
+# Streamlit adds dashboard/ to the import path. The package lives in its sibling src/.
+SOURCE_DIR = str(Path(__file__).resolve().parents[1] / "src")
+if SOURCE_DIR not in sys.path:
+    sys.path.insert(0, SOURCE_DIR)
+
 from pulsecommerce.config import (
     CLAIM_IDLE_MS,
     WC_STORE_URL,
@@ -58,12 +63,11 @@ def _frame(cursor, query: str, columns: list[str], parameters=None) -> pd.DataFr
 
 def _python_environment() -> dict[str, str]:
     environment = os.environ.copy()
-    source_path = str(PROJECT_ROOT / "src")
     current_pythonpath = environment.get("PYTHONPATH")
     environment["PYTHONPATH"] = (
-        source_path
+        SOURCE_DIR
         if not current_pythonpath
-        else source_path + os.pathsep + current_pythonpath
+        else SOURCE_DIR + os.pathsep + current_pythonpath
     )
     return environment
 

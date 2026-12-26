@@ -29,9 +29,21 @@ For a fresh local demo only `DB_PASSWORD` is required in `.env`. The defaults us
 
 The stack runs the schema initializer, worker, scheduler, Streamlit, Prometheus, and Grafana. Open Streamlit on localhost port 8502, Prometheus on 9091, and Grafana on 3001. Scale the existing worker service with `docker compose --profile demo up -d --scale worker=4 worker`.
 
-For a host Python workflow, start Redis and PostgreSQL with `docker compose up -d --wait`, install `requirements.txt`, set `$env:PYTHONPATH = "$PWD\src"`, and run `python -m pulsecommerce.init_db`. Start `python -m pulsecommerce.step_05_worker` and optionally `python -m streamlit run dashboard/app.py` in separate terminals. Rerun the additive schema initializer after updating an existing host deployment.
-
 ## Use the dashboard
+
+To run Streamlit locally with the dependencies installed, open PowerShell in the repository root and run this single command.
+
+```powershell
+streamlit run dashboard/app.py
+```
+
+The dashboard finds `src/` automatically. Its default local address is `http://localhost:8501`. The Compose dashboard uses port 8502. Live data requires Redis, PostgreSQL and an initialized schema.
+
+### Host setup for pipeline commands
+
+For a first-time host setup, install `requirements.txt` and start Redis and PostgreSQL with `docker compose up -d --wait`. In the terminal where you run `python -m pulsecommerce.*` commands, set `$env:PYTHONPATH = "$PWD\src"`. Run `python -m pulsecommerce.init_db` and then `python -m pulsecommerce.step_05_worker`. Rerun the schema initializer after updating an existing host deployment.
+
+### Dashboard views
 
 **Sales** is available from the top navigation. Pick the order source, currency, and date range to see order value, average order value, and the products with the highest item value. Download the current top-20 product report as CSV. WooCommerce and the historical Olist dataset stay separate, and sample carts and synthetic traffic are excluded. WooCommerce totals cover snapshots imported with processing or completed status. Olist totals cover delivered orders. Values are reported per currency and do not reconcile later refunds or status changes.
 
