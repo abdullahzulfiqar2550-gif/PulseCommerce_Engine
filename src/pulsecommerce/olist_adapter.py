@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from pulsecommerce.normalize import CENT, ORDER_NAMESPACE, parse_money
+from pulsecommerce.normalize import ORDER_NAMESPACE, parse_money
 
 OLIST_FILES = {
     "orders": "olist_orders_dataset.csv",
@@ -26,8 +26,13 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
         return [{key.strip(): (value or "").strip() for key, value in row.items()} for row in reader]
 
 
-def build_olist_payload(data_dir: Path) -> tuple[bytes, int]:
-    required = {key: data_dir / filename for key, filename in OLIST_FILES.items()}
+def build_olist_payload(
+    data_dir: Path, manifest: dict[str, dict[str, str]] | None = None,
+) -> tuple[bytes, int]:
+    def input_path(name: str) -> Path:
+        return data_dir / (manifest[name]["staged_path"] if manifest is not None else name)
+
+    required = {key: input_path(filename) for key, filename in OLIST_FILES.items()}
     missing = [path.name for path in required.values() if not path.is_file()]
     if missing:
         raise FileNotFoundError("Missing Olist CSV files: " + ", ".join(missing))
@@ -36,19 +41,19 @@ def build_olist_payload(data_dir: Path) -> tuple[bytes, int]:
     customers = {row["customer_id"]: row for row in _read_csv(required["customers"])}
     products = {row["product_id"]: row for row in _read_csv(required["products"])}
 
-    translation_path = data_dir / OLIST_TRANSLATION
     translations = {}
-    if translation_path.is_file():
+    has_translation = OLIST_TRANSLATION in manifest if manifest is not None else (data_dir / OLIST_TRANSLATION).is_file()
+    if has_translation:
         translations = {
             row["product_category_name"]: row["product_category_name_english"]
-            for row in _read_csv(translation_path)
+            for row in _read_csv(input_path(OLIST_TRANSLATION))
         }
 
     enriched_rows = []
     for item in _read_csv(required["items"]):
         order = orders.get(item["order_id"])
         if order is None:
-            continue
+            raise ValueError("Olist item refers to a missing order: " + item["order_id"])
         customer = customers.get(order["customer_id"], {})
         product = products.get(item["product_id"], {})
         category = product.get("product_category_name", "")
@@ -86,15 +91,14 @@ def normalize_olist(payload: bytes) -> list[dict[str, Any]]:
         if not order_id:
             raise ValueError("Olist order_id must not be empty")
 
-        order = grouped.get(order_id)
-        if order is None:
+        if order_id not in grouped:
             timestamp = str(row.get("order_timestamp", ""))
             try:
                 order_time = datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S")
             except ValueError as error:
                 raise ValueError("Olist order timestamp must use YYYY-MM-DD HH:MM:SS") from error
             order_time = order_time.replace(tzinfo=timezone.utc)
-            order = {
+            grouped[order_id] = {
                 "id": str(uuid.uuid5(ORDER_NAMESPACE, "olist:" + order_id)),
                 "source": "olist",
                 "source_order_id": order_id,
@@ -103,27 +107,27 @@ def normalize_olist(payload: bytes) -> list[dict[str, Any]]:
                 "currency": "BRL",
                 "subtotal": Decimal("0"),
                 "discount_total": Decimal("0"),
+                "shipping_total": Decimal("0"),
                 "grand_total": Decimal("0"),
                 "status": str(row.get("order_status", "unknown")),
                 "items": [],
             }
-            grouped[order_id] = order
 
-        quantity = 1
+        order = grouped[order_id]
         unit_price = parse_money(row["price"])
         freight = parse_money(row["freight"])
-        line_total = (unit_price + freight).quantize(CENT)
         order["subtotal"] += unit_price
-        order["grand_total"] += line_total
+        order["shipping_total"] += freight
+        order["grand_total"] += unit_price + freight
         order["items"].append(
             {
                 "source_line_id": str(row.get("item_id", row_number)),
                 "product_ref": str(row.get("product_id", "")) or None,
                 "product_name": str(row.get("product_name", "Unknown product")),
-                "quantity": quantity,
+                "quantity": 1,
                 "unit_price": unit_price,
                 "discount_amount": Decimal("0"),
-                "line_total": line_total,
+                "line_total": unit_price,
             }
         )
 

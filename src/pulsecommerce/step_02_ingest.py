@@ -4,10 +4,10 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import requests
 
+from pulsecommerce import step_03_staging as staging
 from pulsecommerce.config import (
     DUMMYJSON_URL, MAX_API_BYTES, MAX_CSV_BYTES, PROJECT_ROOT,
     WC_BOOTSTRAP_HOURS, WC_CONSUMER_KEY, WC_CONSUMER_SECRET, WC_STORE_URL,
@@ -15,7 +15,6 @@ from pulsecommerce.config import (
 from pulsecommerce.step_06_database import (
     batch_exists, load_ingestion_checkpoint, mark_batch_queued, register_batch, save_ingestion_checkpoint,
 )
-from pulsecommerce.step_03_staging import stage_payload
 from pulsecommerce.step_04_streams import enqueue_batch, ensure_consumer_group, redis_client
 from pulsecommerce.olist_adapter import OLIST_FILES, OLIST_TRANSLATION, build_olist_payload
 from pulsecommerce.woocommerce import fetch_order_pages, validate_endpoint
@@ -31,7 +30,7 @@ def _stage_and_enqueue(
     suffix: str,
     row_count_hint: int | None,
 ) -> str:
-    batch_id, checksum = stage_payload(raw_payload, suffix=suffix)
+    batch_id, checksum = staging.stage_payload(raw_payload, suffix=suffix)
     staged_path = batch_id + suffix
     register_batch(
         batch_id=batch_id,
@@ -133,15 +132,12 @@ def ingest_olist(data_dir: Path) -> str:
     if (resolved_dir / OLIST_TRANSLATION).is_file():
         names.append(OLIST_TRANSLATION)
     manifest = {}
-    with TemporaryDirectory() as directory:
-        snapshot = Path(directory)
-        for name in names:
-            payload = (resolved_dir / name).read_bytes()
-            source_id, checksum = stage_payload(payload, suffix=".csv")
-            manifest[name] = {"staged_path": source_id + ".csv", "sha256": checksum}
-            (snapshot / name).write_bytes(payload)
-        manifest_id, _ = stage_payload(json.dumps(manifest).encode("utf-8"))
-        raw_payload, order_count = build_olist_payload(snapshot)
+    for name in names:
+        source_id, checksum = staging.stage_payload((resolved_dir / name).read_bytes(), suffix=".csv")
+        manifest[name] = {"staged_path": source_id + ".csv", "sha256": checksum}
+    manifest_id, _ = staging.stage_payload(json.dumps(manifest).encode("utf-8"))
+    # Join the preserved files directly instead of making a second temporary copy.
+    raw_payload, order_count = build_olist_payload(staging.STAGING_ROOT, manifest)
     return _stage_and_enqueue(
         "olist",
         "olist_manifest:" + manifest_id + ".json",

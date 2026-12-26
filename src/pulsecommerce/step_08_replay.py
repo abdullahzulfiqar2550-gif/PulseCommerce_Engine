@@ -27,7 +27,10 @@ def replay(dlq_id: str, corrected_csv: Path | None = None) -> str:
     if corrected_csv is not None:
         if source != "kaggle_csv":
             raise ValueError("A corrected CSV can only replace a Kaggle CSV payload")
-        return ingest_csv(corrected_csv, source_ref='replay:' + dlq_id)
+        replay_id = ingest_csv(corrected_csv, source_ref="replay:" + dlq_id)
+        if replay_id is None:
+            raise ValueError("Corrected CSV was not queued")
+        return replay_id
     try:
         payload = read_staged_payload(staged_path, checksum)
     except FileNotFoundError as error:

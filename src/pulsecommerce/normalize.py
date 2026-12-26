@@ -49,7 +49,7 @@ def normalize_dummyjson(payload: bytes, source: str = "dummyjson") -> list[dict[
             if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
                 raise ValueError("Product quantities must be positive integers")
             unit_price = parse_money(product.get("price"))
-            line_total = parse_money(product.get("total", unit_price * quantity))
+            line_total = parse_money(product.get("discountedTotal", product.get("total", unit_price * quantity)))
             subtotal += unit_price * quantity
             items.append(
                 {
@@ -66,7 +66,8 @@ def normalize_dummyjson(payload: bytes, source: str = "dummyjson") -> list[dict[
             )
 
         reported_total = parse_money(cart.get("total", subtotal))
-        grand_total = parse_money(cart.get("discountedTotal", reported_total))
+        item_total = sum((item["line_total"] for item in items), Decimal("0"))
+        grand_total = parse_money(cart.get("discountedTotal", item_total if items else reported_total))
         discount_total = max(Decimal("0"), reported_total - grand_total).quantize(CENT)
         normalized.append(
             {

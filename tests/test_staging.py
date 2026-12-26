@@ -34,8 +34,9 @@ class StagingTests(unittest.TestCase):
     def test_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             with patch.object(config, "STAGING_ROOT", Path(temporary_directory)):
-                with self.assertRaisesRegex(ValueError, "outside"):
-                    config.staging_path("..\\outside.json")
+                for path in ("..\\outside.json", "../outside.json", str(Path(temporary_directory).resolve())):
+                    with self.subTest(path=path), self.assertRaisesRegex(ValueError, "outside"):
+                        config.staging_path(path)
 
 
 if __name__ == "__main__":

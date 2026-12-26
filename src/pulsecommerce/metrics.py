@@ -1,23 +1,36 @@
 """Expose pipeline metrics for Prometheus."""
 
 import logging
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pulsecommerce.config import (
-    CONSUMER_GROUP, DLQ_STREAM_NAME, STREAM_NAME, WORKER_HEARTBEAT_PREFIX, database_connection,
+    DLQ_STREAM_NAME, WORKER_HEARTBEAT_PREFIX, database_connection,
 )
-from pulsecommerce.step_04_streams import redis_client
+from pulsecommerce.step_04_streams import queue_counts, redis_client
 
 LOGGER = logging.getLogger(__name__)
 
 
+def sustained_backlog(
+    history: list[dict], now: datetime, threshold: int, window: timedelta, max_gap: timedelta,
+) -> bool:
+    """Check uninterrupted high readings, including the sample just before the window."""
+    previous = now
+    for point in reversed(history):
+        if point["depth"] <= threshold or previous - point["time"] > max_gap:
+            return False
+        if now - point["time"] >= window:
+            return True
+        previous = point["time"]
+    return False
+
+
 def metrics() -> str:
     with redis_client() as client:
-        groups = client.xinfo_groups(STREAM_NAME) if client.exists(STREAM_NAME) else []
-        group = next((entry for entry in groups if entry["name"] == CONSUMER_GROUP), {})
-        lag = group.get("lag")
+        lag, pending = queue_counts(client)
         lines = [
-            f"pulse_queue_pending {group.get('pending', 0)}",
+            f"pulse_queue_pending {pending}",
             f"pulse_dlq_entries {client.xlen(DLQ_STREAM_NAME)}",
             f"pulse_workers_active {sum(1 for _ in client.scan_iter(WORKER_HEARTBEAT_PREFIX + '*'))}",
         ]

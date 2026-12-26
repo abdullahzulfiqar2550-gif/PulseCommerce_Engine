@@ -95,6 +95,30 @@ class RecoveryIntegrationTests(unittest.TestCase):
         worker._handle_entry(self.redis, "first", *self.claim())
         self.assert_finished_once(batch_id)
 
+    def test_dead_letter_cannot_be_reopened_by_an_old_delivery(self):
+        batch_id = self.queue_cart()
+        entry = self.claim()
+        database.mark_batch_error(batch_id, "dead_letter", "invalid input")
+        worker._handle_entry(self.redis, "first", *entry)
+        self.assertFalse(database.mark_batch_error(batch_id, "failed", "late failure"))
+        self.assertIsNone(database.persist_batch(batch_id, "late", "second", [], 0))
+        with self.open_test_database() as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT status, attempt_count, last_error FROM batches")
+            self.assertEqual(("dead_letter", 0, "invalid input"), cursor.fetchone())
+        self.assertEqual(0, self.redis.xpending(self.stream, config.CONSUMER_GROUP)["pending"])
+
+    def test_duplicate_line_rolls_back_entire_batch(self):
+        order = woo_order()
+        order["line_items"] *= 2
+        payload = json.dumps({"store": "test", "orders": [order]}).encode()
+        ingest._stage_and_enqueue("woocommerce", "test", payload, ".json", 1)
+        with patch.object(worker, "MAX_DELIVERIES", 1):
+            worker._handle_entry(self.redis, "first", *self.claim())
+        with self.open_test_database() as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT status, (SELECT count(*) FROM orders), "
+                           "(SELECT count(*) FROM pipeline_metrics) FROM batches")
+            self.assertEqual(("dead_letter", 0, 0), cursor.fetchone())
+
     def test_invalid_csv_is_staged_and_dead_lettered(self):
         path = config.STAGING_ROOT / "invalid.csv"
         path.write_bytes(b"wrong,columns\r\n1,2\r\n")

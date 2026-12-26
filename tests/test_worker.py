@@ -10,21 +10,22 @@ class WorkerTests(unittest.TestCase):
         client = Mock()
         fields = {
             "batch_id": "batch-1",
-            "staged_path": "batch-1.json",
-            "checksum": "checksum",
-            "source": "dummyjson",
+            "staged_path": "wrong.json",
+            "checksum": "wrong",
+            "source": "synthetic",
         }
         orders = [{"source_order_id": "order-1"}]
 
         with (
             patch("pulsecommerce.step_05_worker.time.perf_counter", return_value=123.45),
-            patch("pulsecommerce.step_05_worker.mark_batch_processing"),
-            patch("pulsecommerce.step_05_worker.read_staged_payload", return_value=b"{}"),
+            patch.object(worker, "mark_batch_processing", return_value=("dummyjson", "batch-1.json", "checksum")),
+            patch.object(worker, "read_staged_payload", return_value=b"{}") as read,
             patch("pulsecommerce.step_05_worker.normalize_dummyjson", return_value=orders),
             patch("pulsecommerce.step_05_worker.persist_batch", return_value=25.0) as persist,
         ):
             worker.process_entry(client, "worker-test", "1-0", fields)
 
+        read.assert_called_once_with("batch-1.json", "checksum")
         persist.assert_called_once_with(
             "batch-1",
             "checksum",

@@ -7,7 +7,14 @@ from pulsecommerce.normalize import normalize_dummyjson
 from pulsecommerce.olist_adapter import normalize_olist
 
 
-class NormalizeDummyJsonTests(unittest.TestCase):
+class NormalizationTests(unittest.TestCase):
+    def test_cart_uses_discounted_line_total(self):
+        payload = b'{"carts":[{"id":1,"products":[{"id":2,"price":10,"quantity":2,"total":20,"discountedTotal":17}]}]}'
+        [order] = normalize_dummyjson(payload)
+        self.assertEqual(order["items"][0]["line_total"], Decimal("17.00"))
+        self.assertEqual(order["items"][0]["discount_amount"], Decimal("3.00"))
+        self.assertEqual(order["grand_total"], Decimal("17.00"))
+
     def test_normalizes_cart_and_items_with_decimal_money(self):
         payload = json.dumps(
             {
@@ -81,6 +88,24 @@ class NormalizeDummyJsonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing required columns"):
             normalize_kaggle_csv(b"OrderID,CustomerID\n1,2\n")
 
+    def test_kaggle_uses_reported_discounts_and_skips_exact_repeats(self):
+        header = (b"OrderID,CustomerID,OrderDate,ProductCategory,ProductSubCategory,"
+                  b"UnitPrice,Quantity,TotalAmount,DiscountPercent,DiscountAmount,FinalAmount\n")
+        row = b"1,2,2026-12-01,Tools,Drill,10.05,1,10.05,10,1.01,9.04\n"
+        [order] = normalize_kaggle_csv(header + row + row)
+        self.assertEqual(len(order["items"]), 1)
+        self.assertEqual(order["subtotal"], Decimal("10.05"))
+        self.assertEqual(order["discount_total"], Decimal("1.01"))
+        self.assertEqual(order["grand_total"], Decimal("9.04"))
+        self.assertEqual(order["items"][0]["line_total"], Decimal("9.04"))
+
+    def test_kaggle_rejects_inconsistent_order_dates(self):
+        payload = (b"OrderID,CustomerID,OrderDate,ProductCategory,ProductSubCategory,UnitPrice,Quantity,TotalAmount\n"
+                   b"1,2,2026-12-01,Tools,Drill,10,1,10\n"
+                   b"1,2,2026-12-02,Tools,Bit,2,1,2\n")
+        with self.assertRaisesRegex(ValueError, "OrderDate"):
+            normalize_kaggle_csv(payload)
+
     def test_normalizes_olist_joined_rows(self):
         payload = json.dumps(
             {
@@ -107,6 +132,8 @@ class NormalizeDummyJsonTests(unittest.TestCase):
         self.assertEqual(order["currency"], "BRL")
         self.assertEqual(order["subtotal"], Decimal("58.90"))
         self.assertEqual(order["grand_total"], Decimal("72.19"))
+        self.assertEqual(order["shipping_total"], Decimal("13.29"))
+        self.assertEqual(order["items"][0]["line_total"], Decimal("58.90"))
         self.assertEqual(order["items"][0]["quantity"], 1)
 
     def test_accepts_kaggle_csv_m_d_y_dates(self):

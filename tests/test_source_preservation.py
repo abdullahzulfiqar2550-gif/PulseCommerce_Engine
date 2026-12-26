@@ -70,6 +70,25 @@ def woo_order(order_id=101):
 
 
 class WooCommerceSourceTests(unittest.TestCase):
+    def test_missing_page_does_not_advance_checkpoint(self):
+        with (
+            patch.object(ingest, "WC_STORE_URL", "https://shop.example.invalid"),
+            patch.object(ingest, "WC_CONSUMER_KEY", "test"),
+            patch.object(ingest, "WC_CONSUMER_SECRET", "test"),
+            patch.object(ingest, "load_ingestion_checkpoint", return_value=None),
+            patch.object(ingest, "save_ingestion_checkpoint") as save,
+            patch.object(ingest, "_stage_and_enqueue") as enqueue,
+            patch.object(woocommerce.requests, "Session") as session,
+        ):
+            response = session.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.headers = {"X-WP-TotalPages": "2"}
+            response.iter_content.side_effect = [[json.dumps([woo_order()]).encode()], [b"[]"]]
+            with self.assertRaisesRegex(ValueError, "pagination"):
+                ingest.ingest_woocommerce()
+        enqueue.assert_called_once()
+        save.assert_not_called()
+
     def test_import_pages_uses_read_only_endpoint_and_stages_allowed_fields(self):
         endpoint = "https://shop.example.invalid/wp-json/wc/v3/orders"
         since = datetime(2026, 12, 7, tzinfo=timezone.utc)
@@ -125,3 +144,43 @@ class WooCommerceSourceTests(unittest.TestCase):
             woocommerce.normalize_woocommerce(first.encode())[0]["id"],
             woocommerce.normalize_woocommerce(second.encode())[0]["id"],
         )
+
+
+class WooCommercePollingTests(unittest.TestCase):
+    def test_empty_poll_backs_off_and_received_orders_reset_normal_interval(self):
+        from pulsecommerce import step_01_scheduler as scheduler
+
+        poll = scheduler.WooCommercePoll(60)
+        with (
+            patch.object(scheduler.time, "monotonic", return_value=1000) as clock,
+            patch.object(scheduler, "uniform", return_value=0),
+            patch.object(scheduler, "ingest_woocommerce", side_effect=[[], ["batch-id"]]) as ingest,
+        ):
+            poll.run_if_due()
+            self.assertEqual(poll.next_poll, 1120)
+            clock.return_value = 1119
+            poll.run_if_due()
+            self.assertEqual(ingest.call_count, 1)
+            clock.return_value = 1120
+            poll.run_if_due()
+            self.assertEqual(ingest.call_count, 2)
+            self.assertEqual(poll.next_poll, 1180)
+
+    def test_rate_limit_and_auth_errors_delay_the_next_store_request(self):
+        from pulsecommerce import step_01_scheduler as scheduler
+
+        for status, retry_after, expected in ((429, "1800", 2800), (401, None, 1900)):
+            with self.subTest(status=status):
+                poll = scheduler.WooCommercePoll(60)
+                with (
+                    patch.object(scheduler.time, "monotonic", return_value=1000),
+                    patch.object(scheduler, "uniform", return_value=0),
+                    patch.object(
+                        scheduler, "ingest_woocommerce",
+                        side_effect=woocommerce.WooCommerceHTTPError(status, retry_after),
+                    ) as ingest,
+                ):
+                    poll.run_if_due()
+                    poll.run_if_due()
+                    self.assertEqual(poll.next_poll, expected)
+                    self.assertEqual(ingest.call_count, 1)

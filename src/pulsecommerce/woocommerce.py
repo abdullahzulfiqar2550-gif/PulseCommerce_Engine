@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 from uuid import uuid5
 
@@ -19,6 +20,24 @@ LINE_FIELDS = (
     "id", "product_id", "variation_id", "sku", "name", "quantity", "subtotal", "total",
 )
 REQUEST_FIELDS = ",".join((*ORDER_FIELDS, "line_items"))
+
+
+class WooCommerceHTTPError(RuntimeError):
+    def __init__(self, status: int, retry_after: str | None):
+        super().__init__(f"WooCommerce order request returned HTTP {status}")
+        self.status = status
+        self.retry_after_seconds = 0
+        if retry_after:
+            try:
+                self.retry_after_seconds = max(0, int(retry_after))
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    self.retry_after_seconds = max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+                except (TypeError, ValueError, OverflowError):
+                    pass
 
 
 def validate_endpoint(base_url: str) -> str:
@@ -77,13 +96,16 @@ def fetch_order_pages(
     }
     with requests.Session() as session:
         page = 1
+        expected_pages = None
         while True:
             with session.get(
                 endpoint, params={**params, "page": page}, auth=(key, secret),
                 timeout=(3, 30), stream=True, allow_redirects=False,
             ) as response:
                 if response.status_code != 200:
-                    raise RuntimeError(f"WooCommerce order request returned HTTP {response.status_code}")
+                    raise WooCommerceHTTPError(
+                        response.status_code, response.headers.get("Retry-After")
+                    )
                 raw = bytearray()
                 for chunk in response.iter_content(chunk_size=65536):
                     raw.extend(chunk)
@@ -95,6 +117,10 @@ def fetch_order_pages(
                     raise ValueError("WooCommerce did not provide a valid pagination header") from error
 
             orders = _project_orders(json.loads(raw))
+            if expected_pages is None:
+                expected_pages = total_pages
+            if total_pages < 0 or total_pages != expected_pages or bool(orders) != (total_pages > 0):
+                raise ValueError("Inconsistent WooCommerce pagination. Retry this import window.")
             if orders:
                 # WordPress can select the line_items array, including private custom metadata.
                 # Persist only the documented order and item fields.

@@ -1,11 +1,11 @@
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 import altair as alt
@@ -18,10 +18,12 @@ from pulsecommerce.config import (
     CLAIM_IDLE_MS,
     WC_STORE_URL,
     CONSUMER_GROUP,
+    DB_HOST,
     DB_PORT,
     DLQ_STREAM_NAME,
     MAX_DELIVERIES,
     PROJECT_ROOT,
+    REDIS_HOST,
     REDIS_PORT,
     STREAM_NAME,
     WORKER_HEARTBEAT_PREFIX,
@@ -29,7 +31,8 @@ from pulsecommerce.config import (
     database_connection,
     staging_path,
 )
-from pulsecommerce.step_04_streams import redis_client
+from pulsecommerce.metrics import sustained_backlog
+from pulsecommerce.step_04_streams import queue_counts, redis_client
 
 st.set_page_config(
     page_title="PulseCommerce | Pipeline health",
@@ -44,6 +47,8 @@ QUEUE_HISTORY_WINDOW = timedelta(minutes=30)
 QUEUE_HISTORY_LIMIT = 360
 REFRESH_INTERVAL_SECONDS = 5
 WORKER_LOG_DIRECTORY = PROJECT_ROOT / "data" / "logs"
+SALES_STATUSES = {"woocommerce": ["processing", "completed"], "olist": ["delivered"]}
+AlertStatus = tuple[str, Literal["red", "orange", "green", "gray"], str]
 
 
 def _frame(cursor, query: str, columns: list[str], parameters=None) -> pd.DataFrame:
@@ -181,20 +186,7 @@ def _rerun_after_worker_action(message: str) -> None:
 @st.cache_data(ttl=3, max_entries=1, show_spinner=False)
 def load_monitor_data() -> dict[str, Any]:
     client = redis_client()
-    stream_exists = bool(client.exists(STREAM_NAME))
-    groups = client.xinfo_groups(STREAM_NAME) if stream_exists else []
-    group = next(
-        (item for item in groups if item.get("name") == CONSUMER_GROUP),
-        None,
-    )
-    if group is None:
-        waiting_entries = 0
-        pending_entries = 0
-    else:
-        waiting_entries = group.get("lag")
-        pending_entries = int(
-            client.xpending(STREAM_NAME, CONSUMER_GROUP)["pending"]
-        )
+    waiting_entries, pending_entries = queue_counts(client)
 
     queue_depth = (
         None
@@ -208,6 +200,9 @@ def load_monitor_data() -> dict[str, Any]:
             count=100,
         )
     )
+    timestamps = client.mget([WORKER_HEARTBEAT_PREFIX + worker for worker in active_workers]) if active_workers else []
+    heartbeats = [(worker, max(0, int(time.time() - float(ts))))
+                  for worker, ts in zip(active_workers, timestamps) if ts is not None]
     dead_letter_rows = [
         {
             "Stream ID": entry_id,
@@ -218,7 +213,8 @@ def load_monitor_data() -> dict[str, Any]:
             "Error": fields.get("error_message", ""),
             "Worker": fields.get("worker_id", ""),
         }
-        for entry_id, fields in client.xrevrange(DLQ_STREAM_NAME, count=25)
+        for entry_id, fields in client.xrevrange(DLQ_STREAM_NAME, count=25) or []
+        if entry_id and fields
     ]
 
     with closing(database_connection()) as connection:
@@ -264,11 +260,12 @@ def load_monitor_data() -> dict[str, Any]:
                 SELECT currency, COUNT(*) AS orders,
                        SUM(grand_total) AS order_value
                 FROM orders
-                WHERE source = 'woocommerce'
+                WHERE source = 'woocommerce' AND status = ANY(%s)
                 GROUP BY currency
                 ORDER BY currency
                 """,
                 ["Currency", "Orders", "Order value"],
+                (SALES_STATUSES["woocommerce"],),
             )
             recent_batches = _frame(
                 cursor,
@@ -342,7 +339,8 @@ def load_monitor_data() -> dict[str, Any]:
         "queue_depth": queue_depth,
         "waiting_entries": waiting_entries,
         "pending_entries": pending_entries,
-        "active_workers": active_workers,
+        "active_workers": [worker for worker, _ in heartbeats],
+        "heartbeats": heartbeats,
         "batches_per_minute": batches_per_minute,
         "worker_rate_data": worker_rate_data,
         "worker_p95_data": worker_p95_data,
@@ -385,28 +383,22 @@ def _queue_history(queue_depth: int | None) -> list[dict[str, Any]]:
 def _backlog_status(
     history: list[dict[str, Any]],
     queue_depth: int | None,
-) -> tuple[str, str, str]:
+) -> AlertStatus:
     if queue_depth is None:
         return "Unknown", "gray", "Redis has not reported consumer-group lag."
-    now = datetime.now(timezone.utc)
-    cutoff = now - QUEUE_ALERT_WINDOW
-    recent = [point for point in history if point["time"] >= cutoff]
-    sustained = (
-        queue_depth > QUEUE_ALERT_THRESHOLD
-        and len(recent) >= 2
-        and recent[0]["time"] <= cutoff
-        and all(point["depth"] > QUEUE_ALERT_THRESHOLD for point in recent)
-    )
-    if sustained:
+    if queue_depth <= QUEUE_ALERT_THRESHOLD:
+        return "Normal", "green", "Queue depth is at or below the alert threshold."
+    if sustained_backlog(
+        history, datetime.now(timezone.utc), QUEUE_ALERT_THRESHOLD, QUEUE_ALERT_WINDOW,
+        max_gap=timedelta(seconds=3 * REFRESH_INTERVAL_SECONDS),
+    ):
         return "Alert", "red", "Queue depth has stayed above 20 for 2 minutes."
-    if queue_depth > QUEUE_ALERT_THRESHOLD:
-        return "Watching", "orange", "Queue depth is above 20; checking duration."
-    return "Normal", "green", "Queue depth is below the alert threshold."
+    return "Watching", "orange", "Queue depth is above 20. Checking duration."
 
 
 def _dead_letter_status(
     dead_letter_count: int,
-) -> tuple[str, str, str]:
+) -> AlertStatus:
     previous_count = st.session_state.get("previous_dead_letter_count")
     st.session_state["previous_dead_letter_count"] = dead_letter_count
     if dead_letter_count == 0:
@@ -442,9 +434,8 @@ def _render_queue_chart(history: list[dict[str, Any]]) -> None:
                 for point in history
             ]
         )
-        depth_line = alt.Chart(chart_data).mark_line(
-            color="#4d8dff",
-            strokeWidth=2,
+        depth_line = alt.Chart(
+            chart_data, mark=alt.MarkDef(type="line", color="#4d8dff", strokeWidth=2),
         ).encode(
             x=alt.X("Time:T", title=None, axis=alt.Axis(format="%H:%M:%S")),
             y=alt.Y("Queue depth:Q", title=None, scale=alt.Scale(zero=True)),
@@ -453,10 +444,8 @@ def _render_queue_chart(history: list[dict[str, Any]]) -> None:
                 alt.Tooltip("Queue depth:Q"),
             ],
         )
-        threshold_line = alt.Chart(chart_data).mark_line(
-            color="#e44b58",
-            strokeDash=[5, 4],
-            strokeWidth=1,
+        threshold_line = alt.Chart(
+            chart_data, mark=alt.MarkDef(type="line", color="#e44b58", strokeDash=[5, 4], strokeWidth=1),
         ).encode(
             x=alt.X("Time:T", title=None),
             y=alt.Y("Alert threshold:Q", title=None),
@@ -467,13 +456,13 @@ def _render_queue_chart(history: list[dict[str, Any]]) -> None:
 
 def _render_alerts(
     worker_count: int,
-    queue_status: tuple[str, str, str],
+    queue_status: AlertStatus,
     dead_letter_count: int,
     missing_payloads: int,
 ) -> None:
     with st.container(border=True):
         st.markdown("**Alert rules**")
-        rows = [
+        rows: list[tuple[str, AlertStatus]] = [
             (
                 "WorkerDown",
                 ("Normal", "green", f"{worker_count} worker(s) reporting heartbeat.")
@@ -565,46 +554,119 @@ def render_pipeline_study(data: dict[str, Any] | None) -> None:
         )
 
 
+def _table(headers, rows, empty):
+    from html import escape
+
+    head = "".join(f"<th>{escape(label)}</th>" for label in headers)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{escape(str(value))}</td>" for value in row) + "</tr>"
+        for row in rows
+    )
+    if not body:
+        body = f'<tr><td colspan="{len(headers)}">{escape(empty)}</td></tr>'
+    st.html(f'<div class="pc-table"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
+
+
+STATES = {"All states": None, "Staged": "pending", "Queued": "queued",
+          "Processing": "processing", "Completed": "done", "Failed": "failed",
+          "Dead letter": "dead_letter"}
+
+
+def render_batches():
+    title, search, state = st.columns([2, 2, 1.4], vertical_alignment="center")
+    title.subheader("Batch activity", anchor=False)
+    term = search.text_input("Find a batch", placeholder="Source, batch ID or worker", label_visibility="collapsed")
+    choice = state.selectbox("Batch status", list(STATES), label_visibility="collapsed")
+    filters = (term.strip().lower(), STATES[choice])
+    if st.session_state.get("batch_filters") != filters:
+        st.session_state.batch_filters = filters
+        st.session_state.batch_page = 0
+    page = st.session_state.batch_page
+    with closing(database_connection()) as conn, conn.cursor() as cursor:
+        batches = _frame(cursor, """
+            SELECT source, status, row_count_hint, worker_id, attempt_count,
+                   created_at AT TIME ZONE 'UTC', batch_id::text, last_error
+            FROM batches
+            WHERE (%s IS NULL OR status = %s)
+              AND strpos(lower(concat_ws(' ',source,worker_id,batch_id)), %s) > 0
+            ORDER BY created_at DESC, batch_id DESC LIMIT 11 OFFSET %s
+        """, ["Source", "Status", "Rows", "Worker", "Attempts", "Created (UTC)", "Batch ID", "Error"],
+            (filters[1], filters[1], filters[0], page * 10))
+    if batches.empty:
+        st.info("No matching batches on this page." if page or any(filters) else
+                "No batches yet. Open Controls to import orders or queue a test batch.")
+    else:
+        labels = {value: key for key, value in STATES.items()}
+        batches["Status"] = batches["Status"].replace(labels)
+        st.dataframe(batches.head(10), hide_index=True, width="stretch",
+                     column_config={"Created (UTC)": st.column_config.DatetimeColumn(format="DD MMM YYYY, HH:mm:ss")})
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.caption(f"Page {page + 1}  ·  Newest first  ·  Up to 10 batches per page")
+        def move_page(delta):
+            st.session_state.batch_page += delta
+        st.button("Previous", disabled=page == 0, on_click=move_page, args=(-1,))
+        st.button("Next", disabled=len(batches) <= 10, on_click=move_page, args=(1,))
+
+
 @st.fragment(run_every=f"{REFRESH_INTERVAL_SECONDS}s")
-def render_pipeline_monitor() -> None:
+def render_pipeline_monitor():
     data = _load_or_report()
-    render_pipeline_study(data)
     if data is None:
         return
-
     queue_depth = data["queue_depth"]
     history = _queue_history(queue_depth)
     queue_status = _backlog_status(history, queue_depth)
     worker_count = len(data["active_workers"])
+    waiting = data["waiting_entries"]
+    pending = data["pending_entries"]
+    dead = data["dead_letter_count"]
+    now = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+    status = "Workers online" if worker_count else "No workers online"
+    tone = "green" if worker_count else "amber"
+    st.html(f"""<div class="pc-heading"><h2>Order pipeline</h2>
+        <span class="{tone}">● &nbsp;{status}</span><small>Updated {now} &nbsp; / &nbsp; Every 5s</small></div>""")
+    cards = [
+        ("Queue depth", queue_depth, "Waiting + unacknowledged", "blue"),
+        ("Online workers", worker_count, "Active Redis heartbeats", "teal"),
+        ("Throughput", data["batches_per_minute"], "Batches committed in 60s", "violet"),
+        ("Dead letters", dead, "Retained stream entries", "orange"),
+    ]
+    tiles = "".join(
+        f'<section class="{color}"><span>{name}</span><strong>{value if value is not None else "—"}</strong><small>{note}</small></section>'
+        for name, value, note, color in cards
+    )
+    st.html(f'<div class="pc-cards">{tiles}</div>')
+    left, right = st.columns(2, gap="medium")
+    with left:
+        st.subheader("Queues", anchor=False)
+        st.caption(f"Redis Streams  /  {CONSUMER_GROUP}")
+        _table(["Stream", "State", "Batches"], [
+            (STREAM_NAME, "Waiting", waiting if waiting is not None else "Unknown"),
+            (STREAM_NAME, "Pending acknowledgement", pending),
+            (DLQ_STREAM_NAME, "Dead letter", dead),
+        ], "No queues")
+    with right:
+        st.subheader("Workers", anchor=False)
+        st.caption("Heartbeat age and completed batches over the last 30 minutes")
+        counts = data["worker_rate_data"].groupby("Worker")["Batches"].sum().to_dict()
+        _table(["Worker ID", "Heartbeat", "Batches"], [
+            (worker, f"{age}s ago", counts.get(worker, 0))
+            for worker, age in data["heartbeats"]
+        ], "No active heartbeats. Start a worker from Controls.")
+    if not worker_count and (pending or waiting):
+        st.warning("Batches are waiting for a worker. Open Controls to start one.")
+    with st.container(border=True):
+        try:
+            render_batches()
+        except psycopg2.Error:
+            st.warning("Could not refresh batch activity. Retrying in five seconds.")
+    with st.expander("Performance and alerts"):
+        render_performance(data, history, queue_status, worker_count)
+    with st.expander("Trace a recent batch"):
+        render_pipeline_study(data)
 
-    workers, queue, throughput, dead_letter = st.columns(4, gap="small")
-    workers.metric(
-        "Workers up",
-        str(worker_count),
-        border=True,
-        help=(
-            "Workers publish Redis heartbeats every 5 seconds; "
-            "heartbeats expire after 20 seconds."
-        ),
-    )
-    queue.metric(
-        "Queue depth",
-        "Unknown" if queue_depth is None else f"{queue_depth:,}",
-        border=True,
-        help="Waiting stream entries plus entries pending acknowledgement.",
-    )
-    throughput.metric(
-        "Batches / min",
-        f"{data['batches_per_minute']:.1f}",
-        border=True,
-        help="Successfully committed batches recorded in the last 60 seconds.",
-    )
-    dead_letter.metric(
-        "Dead letter",
-        f"{data['dead_letter_count']:,}",
-        border=True,
-    )
 
+def render_performance(data, history, queue_status, worker_count):
     left, right = st.columns([1.5, 1], gap="small")
     with left:
         with st.container(border=True):
@@ -652,7 +714,7 @@ def render_pipeline_monitor() -> None:
     with st.expander("Project and data details", icon=":material/info:"):
         st.markdown(
             "**Data path**  \n"
-            "DummyJSON / Kaggle CSV / Olist CSVs → checksummed local staging → "
+            "WooCommerce / DummyJSON / Kaggle CSV / Olist CSVs → checksummed local staging → "
             "Redis Streams → Python workers → PostgreSQL → this dashboard"
         )
         st.markdown(
@@ -663,7 +725,7 @@ def render_pipeline_monitor() -> None:
         )
         st.markdown(
             f"**Runtime**  \n"
-            f"Redis `localhost:{REDIS_PORT}` · PostgreSQL `localhost:{DB_PORT}` · "
+            f"Redis `{REDIS_HOST}:{REDIS_PORT}` · PostgreSQL `{DB_HOST}:{DB_PORT}` · "
             f"pending recovery after {CLAIM_IDLE_MS:,} ms · "
             f"DLQ after {MAX_DELIVERIES} deliveries"
         )
@@ -684,7 +746,8 @@ def render_pipeline_monitor() -> None:
 
 
 def render_pipeline_controls() -> None:
-    with st.expander("Pipeline controls", icon=":material/tune:"):
+    st.subheader("Pipeline controls")
+    with st.container(border=True):
         st.caption(
             "Run fixed local pipeline actions. Commands are allow-listed; "
             "worker logs are written to data\\logs."
@@ -705,7 +768,7 @@ def render_pipeline_controls() -> None:
                 "Start pipeline",
                 type="primary",
                 help="Start Redis/PostgreSQL, initialize the schema, and start a worker if none is active.",
-                use_container_width=True,
+                width="stretch",
             ):
                 if _run_command(
                     "Start Redis and PostgreSQL",
@@ -730,19 +793,19 @@ def render_pipeline_controls() -> None:
                     except (OSError, RedisError, RuntimeError) as error:
                         st.error(f"Could not start a worker: {error}")
 
-            if services.button("Start services", use_container_width=True):
+            if services.button("Start services", width="stretch"):
                 _run_command(
                     "Start Redis and PostgreSQL",
                     ["docker", "compose", "up", "-d", "--wait"],
                     timeout_seconds=240,
                 )
-            if stop_services.button("Stop services", use_container_width=True):
+            if stop_services.button("Stop services", width="stretch"):
                 _run_command(
                     "Stop Redis and PostgreSQL",
                     ["docker", "compose", "down"],
                     timeout_seconds=120,
                 )
-            if initialize.button("Initialize database", use_container_width=True):
+            if initialize.button("Initialize database", width="stretch"):
                 _run_command(
                     "Initialize database",
                     [sys.executable, "-m", "pulsecommerce.init_db"],
@@ -750,7 +813,7 @@ def render_pipeline_controls() -> None:
 
             st.markdown("**Workers**")
             worker_start, worker_select, worker_stop = st.columns([1, 2, 1])
-            if worker_start.button("Start worker", use_container_width=True):
+            if worker_start.button("Start worker", width="stretch"):
                 try:
                     worker_id, log_path = _launch_worker()
                     _rerun_after_worker_action(
@@ -769,7 +832,7 @@ def render_pipeline_controls() -> None:
             if worker_stop.button(
                 "Stop worker",
                 disabled=not worker_ids,
-                use_container_width=True,
+                width="stretch",
             ):
                 try:
                     remaining = _request_worker_stops([selected_worker])
@@ -824,7 +887,7 @@ def render_pipeline_controls() -> None:
         ingest_columns = st.columns(4)
         if ingest_columns[0].button(
             "Download Kaggle CSV",
-            use_container_width=True,
+            width="stretch",
         ):
             _run_command(
                 "Download Kaggle CSV",
@@ -835,7 +898,7 @@ def render_pipeline_controls() -> None:
             "Ingest Kaggle CSV",
             disabled=not kaggle_csv.is_file(),
             help="Download the dataset first if the CSV is not present.",
-            use_container_width=True,
+            width="stretch",
         ):
             _run_command(
                 "Ingest Kaggle CSV",
@@ -844,7 +907,7 @@ def render_pipeline_controls() -> None:
             )
         if ingest_columns[2].button(
             "Ingest DummyJSON",
-            use_container_width=True,
+            width="stretch",
         ):
             _run_command(
                 "Ingest DummyJSON",
@@ -856,7 +919,7 @@ def render_pipeline_controls() -> None:
             "Import WooCommerce orders",
             disabled=not WC_STORE_URL,
             help="Configure WC_STORE_URL and a read-only API key in .env.",
-            use_container_width=True,
+            width="stretch",
         ):
             _run_command(
                 "Import WooCommerce orders",
@@ -869,14 +932,14 @@ def render_pipeline_controls() -> None:
             "Ingest Olist CSVs",
             disabled=not olist_ready,
             help="Requires the four Olist CSV files under data\\.",
-            use_container_width=True,
+            width="stretch",
         ):
             _run_command(
                 "Ingest Olist CSVs",
                 [sys.executable, "-m", "pulsecommerce.step_02_ingest", "--olist"],
                 timeout_seconds=300,
             )
-        if reconcile.button("Reconcile pending batches", use_container_width=True):
+        if reconcile.button("Reconcile pending batches", width="stretch"):
             _run_command(
                 "Reconcile pending batches",
                 [sys.executable, "-m", "pulsecommerce.step_07_reconcile"],
@@ -884,9 +947,9 @@ def render_pipeline_controls() -> None:
 
         st.markdown("**Demo and replay**")
         burst, poison = st.columns(2)
-        if burst.button("Queue 8 synthetic batches", use_container_width=True):
+        if burst.button("Queue 8 synthetic batches", width="stretch"):
             _run_command("Queue demo burst", [sys.executable, "-m", "pulsecommerce.step_09_benchmark", "--demo", "burst"])
-        if poison.button("Queue malformed batch", use_container_width=True):
+        if poison.button("Queue malformed batch", width="stretch"):
             _run_command("Queue malformed batch", [sys.executable, "-m", "pulsecommerce.step_09_benchmark", "--demo", "poison"])
 
         try:
@@ -911,7 +974,137 @@ def render_pipeline_controls() -> None:
                 )
 
 
-st.title("PulseCommerce")
-st.caption("Live Redis Streams and PostgreSQL monitor · refreshes every 5 seconds")
-render_pipeline_monitor()
-render_pipeline_controls()
+@st.cache_data(ttl=30, max_entries=64, show_spinner=False)
+def sales_report(source: str, currency: str, start: date, end: date) -> dict:
+    start_utc = datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc)
+    end_utc = datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+    filters = (source, currency, start_utc, end_utc, SALES_STATUSES[source])
+    order_filter = """
+        o.source = %s AND o.currency = %s
+        AND o.order_time_utc >= %s AND o.order_time_utc < %s
+        AND o.status = ANY(%s)
+    """
+    with closing(database_connection()) as connection, connection.cursor() as cursor:
+        connection.set_session(isolation_level="REPEATABLE READ", readonly=True)
+        cursor.execute(f"""
+            SELECT COUNT(*), COALESCE(SUM(o.grand_total), 0)
+            FROM orders o WHERE {order_filter}
+        """, filters)
+        count, value = cursor.fetchone()
+        daily = _frame(cursor, f"""
+            SELECT (o.order_time_utc AT TIME ZONE 'UTC')::date, SUM(o.grand_total)
+            FROM orders o WHERE {order_filter}
+            GROUP BY 1 ORDER BY 1
+        """, ["Date", "Order value"], filters)
+        products = _frame(cursor, f"""
+            SELECT i.product_name, i.sku, i.product_ref, SUM(i.quantity),
+                   -- Older Olist imports included freight in line_total.
+                   SUM(CASE WHEN o.source = 'olist' THEN i.unit_price * i.quantity
+                            ELSE i.line_total END) AS item_value
+            FROM order_items i JOIN orders o ON o.id = i.order_id
+            WHERE {order_filter}
+            GROUP BY 1, 2, 3
+            ORDER BY item_value DESC, i.product_name, i.sku, i.product_ref
+            LIMIT 20
+        """, ["Product", "SKU", "Product ID", "Units", "Item value"], filters)
+    return {"orders": count, "value": value, "daily": daily, "products": products}
+
+
+@st.cache_data(ttl=30, max_entries=2, show_spinner=False)
+def sales_periods(source: str) -> list:
+    with closing(database_connection()) as connection, connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT currency, MAX((order_time_utc AT TIME ZONE 'UTC')::date)
+            FROM orders WHERE source = %s AND status = ANY(%s)
+            GROUP BY currency ORDER BY currency
+        """, (source, SALES_STATUSES[source]))
+        return cursor.fetchall()
+
+
+def render_sales_workspace() -> None:
+    st.title("Sales performance")
+    st.caption("Find which products customers buy and how order value changes over time.")
+    try:
+        woo_periods = sales_periods("woocommerce")
+        olist_periods = sales_periods("olist")
+    except psycopg2.Error:
+        st.error("Orders are temporarily unavailable. Try again when the database is online.")
+        return
+    source = st.radio(
+        "Order source", ["woocommerce", "olist"], horizontal=True,
+        index=0 if woo_periods or not olist_periods else 1,
+        format_func={"woocommerce": "My WooCommerce orders", "olist": "Olist historical dataset"}.get,
+    )
+    periods = dict(woo_periods if source == "woocommerce" else olist_periods)
+    if not periods:
+        if source == "woocommerce":
+            st.info("No processing or completed WooCommerce orders are available.")
+        else:
+            st.info("No delivered Olist orders are available.")
+        return
+
+    left, right = st.columns([1, 2])
+    currency = left.selectbox("Currency", list(periods))
+    end = periods[currency]
+    window = right.date_input("Order dates (UTC)", (end - timedelta(days=29), end),
+                              key=f"sales_dates_{source}_{currency}")
+    if len(window) != 2:
+        st.info("Select a start and end date.")
+        return
+    try:
+        data = sales_report(source, currency, *window)
+    except psycopg2.Error:
+        st.error("The sales report could not be loaded. Try again in a moment.")
+        return
+
+    if not data["orders"]:
+        st.info("No eligible orders in that period. Try another date range.")
+        return
+
+    count, value = data["orders"], data["value"]
+    cards = st.columns(3, gap="small")
+    cards[0].metric("Orders", f"{count:,}", border=True)
+    cards[1].metric("Order value", f"{currency} {value:,.2f}", border=True)
+    cards[2].metric("Average order value", f"{currency} {value / count:,.2f}", border=True)
+    st.caption(
+        "WooCommerce uses the status recorded at import. This view includes processing and completed orders."
+        if source == "woocommerce" else "Historical Olist data. This view includes delivered orders."
+    )
+
+    trend, top = st.columns([3, 2], gap="medium")
+    with trend:
+        st.subheader("Daily order value")
+        daily = data["daily"].set_index("Date")
+        daily.index = pd.to_datetime(daily.index)
+        daily = daily.reindex(pd.date_range(*window), fill_value=0)
+        st.line_chart(daily.astype(float), height=260)
+    with top:
+        st.subheader("Products by item value")
+        products = data["products"]
+        if products.empty:
+            st.caption("There are no line items for these orders.")
+        else:
+            st.dataframe(products, hide_index=True, height=260)
+            st.download_button(
+                "Download product report", products.to_csv(index=False).encode("utf-8"),
+                file_name="pulsecommerce-products.csv", mime="text/csv",
+            )
+    st.caption("Order value includes shipping. Item value excludes shipping and order-level taxes.")
+
+
+
+st.html(Path(__file__).with_name("style.css"))
+brand, navigation = st.columns([1.2, 1], vertical_alignment="center")
+with brand:
+    st.html("""<div class="pc-brand"><svg width="36" height="36" viewBox="0 0 36 36">
+        <rect width="36" height="36" rx="10" fill="#2457DB"/>
+        <path d="M5 19H12L16 9L21 27L25 17H31" fill="none" stroke="white" stroke-width="2.6" stroke-linejoin="round"/>
+        </svg>PulseCommerce <small>ENGINE</small></div>""")
+view = navigation.segmented_control("Workspace", ["Operations", "Sales", "Controls"],
+    default="Operations", label_visibility="collapsed", width="stretch")
+if view == "Sales":
+    render_sales_workspace()
+elif view == "Controls":
+    render_pipeline_controls()
+else:
+    render_pipeline_monitor()

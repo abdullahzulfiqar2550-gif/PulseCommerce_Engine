@@ -82,14 +82,19 @@ def persist_batch(
     with database_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT status FROM batches WHERE batch_id = %s FOR UPDATE",
+                "SELECT status, source, sha256 FROM batches WHERE batch_id = %s FOR UPDATE",
                 (batch_id,),
             )
             batch = cursor.fetchone()
             if batch is None:
                 raise ValueError("Batch is not registered: " + batch_id)
-            if batch[0] == "done":
+            status, source, registered_checksum = batch
+            if status in ("done", "dead_letter"):
                 return None
+            if checksum != registered_checksum or any(order["source"] != source for order in orders):
+                raise ValueError("Orders do not match the registered batch")
+            if len({order["id"] for order in orders}) != len(orders):
+                raise ValueError("Duplicate order in the same batch")
 
             order_rows = [
                 (
@@ -118,6 +123,8 @@ def persist_batch(
                 fetch=True,
             )
             inserted_ids = {order_id for (order_id,) in inserted}
+            # Only new orders get items. A duplicate line within a new order
+            # must fail the transaction instead of silently dropping revenue.
             item_rows = [
                 (
                     order["id"], item["source_line_id"], item["product_ref"], item.get("sku"),
@@ -135,7 +142,6 @@ def persist_batch(
                     order_id, source_line_id, product_ref, sku, product_name, quantity,
                     unit_price, discount_amount, line_total
                 ) VALUES %s
-                ON CONFLICT (order_id, source_line_id) DO NOTHING
                 """,
                 item_rows,
                 page_size=DB_INSERT_PAGE_SIZE,
@@ -144,7 +150,7 @@ def persist_batch(
             cursor.execute(
                 """
                 UPDATE batches
-                SET status = 'done', completed_at = NOW(), last_error = NULL,
+                SET status = 'done', completed_at = clock_timestamp(), last_error = NULL,
                     worker_id = %s
                 WHERE batch_id = %s
                 """,
@@ -154,8 +160,8 @@ def persist_batch(
             cursor.execute(
                 """
                 INSERT INTO pipeline_metrics
-                    (batch_id, worker_id, rows_processed, processing_time_ms)
-                VALUES (%s, %s, %s, %s)
+                    (batch_id, worker_id, rows_processed, processing_time_ms, recorded_at)
+                VALUES (%s, %s, %s, %s, clock_timestamp())
                 RETURNING metric_id
                 """,
                 (batch_id, worker_id, len(inserted), processing_time_ms),
@@ -187,7 +193,8 @@ def mark_batch_queued(batch_id: str, entry_id: str) -> None:
             )
 
 
-def mark_batch_processing(batch_id: str, worker_id: str) -> bool:
+def mark_batch_processing(batch_id: str, worker_id: str) -> tuple[str, str, str] | None:
+    """Return the registered source, file and checksum, or None for a terminal batch."""
     with database_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -195,16 +202,18 @@ def mark_batch_processing(batch_id: str, worker_id: str) -> bool:
                 UPDATE batches
                 SET status = 'processing', processing_at = NOW(),
                     attempt_count = attempt_count + 1, worker_id = %s
-                WHERE batch_id = %s AND status <> 'done'
+                WHERE batch_id = %s AND status NOT IN ('done', 'dead_letter')
+                RETURNING source, staged_path, sha256
                 """,
                 (worker_id, batch_id),
             )
-            if cursor.rowcount:
-                return True
+            record = cursor.fetchone()
+            if record:
+                return record
             cursor.execute("SELECT status FROM batches WHERE batch_id = %s", (batch_id,))
             if cursor.fetchone() is None:
                 raise ValueError("Batch is not registered: " + batch_id)
-            return False
+            return None
 
 
 def mark_batch_error(batch_id: str, status: str, message: str) -> bool:
@@ -216,14 +225,15 @@ def mark_batch_error(batch_id: str, status: str, message: str) -> bool:
                 """
                 UPDATE batches
                 SET status = %s, last_error = %s
-                WHERE batch_id = %s AND status <> 'done'
+                WHERE batch_id = %s AND status NOT IN ('done', 'dead_letter')
                 """,
                 (status, message[:2000], batch_id),
             )
             if cursor.rowcount:
                 return True
             cursor.execute("SELECT status FROM batches WHERE batch_id = %s", (batch_id,))
-            return cursor.fetchone() != ("done",)
+            # Unknown batch IDs can still be recorded in the Redis dead-letter stream.
+            return cursor.fetchone() is None
 
 
 def recoverable_batches(stale_after_ms: int) -> list[tuple[str, str, str, str, int, str | None]]:

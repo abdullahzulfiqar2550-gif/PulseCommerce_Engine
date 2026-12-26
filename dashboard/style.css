@@ -1,0 +1,35 @@
+.stMainBlockContainer {max-width:1400px;padding:3.8rem 4% 3rem}
+.pc-brand,.pc-heading {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.pc-brand {font-size:23px;font-weight:750;letter-spacing:-.8px}
+.pc-brand small {font-size:10px;letter-spacing:1.6px;color:#2457db;background:#e7efff;padding:4px 7px;border-radius:5px}
+.pc-heading {border-top:1px solid #dce4ef;padding-top:20px}
+.pc-heading h2 {font-size:26px;letter-spacing:-.7px;padding:0;margin:0}
+.pc-heading span {border-radius:20px;font-weight:600;padding:5px 11px;font-size:12px}
+.pc-heading .green {background:#dff7ee;color:#08674e}
+.pc-heading .amber {background:#fff0d8;color:#914308}
+.pc-heading small {margin-left:auto}
+.pc-heading small,.pc-cards small {color:#576a83;font-size:13px}
+.pc-cards {display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+.pc-cards section,.pc-table {background:white;border:1px solid #dde5ef;border-radius:13px;box-shadow:0 2px 4px #15284505}
+.pc-cards section {padding:16px 20px;display:grid;gap:4px}
+.pc-cards span {font-size:14px;font-weight:600;color:#455875}
+.pc-cards strong {font-size:32px;line-height:1.2;font-variant-numeric:tabular-nums}
+.pc-cards .blue {color:#2457db}
+.pc-cards .teal {color:#00816c}
+.pc-cards .violet {color:#7041c5}
+.pc-cards .orange {color:#b95017}
+.pc-table {overflow:auto;max-height:245px;min-height:172px}
+.pc-table table {width:100%;border-collapse:collapse;font-size:14px}
+.pc-table th,.pc-table td {text-align:left;padding:11px 15px;border:0;border-bottom:1px solid #edf1f6}
+.pc-table th {color:#536882;background:#eff4fb;font-size:12px;position:sticky;top:0}
+.pc-table td:first-child {font-family:monospace;color:#224e99;overflow-wrap:anywhere}
+.pc-table tr:last-child td {border:0}
+.pc-table tr:hover {background:#f7faff}
+.pc-table :is(td,th):last-child {text-align:right;font-weight:600}
+.pc-table td[colspan] {text-align:center!important;font:14px sans-serif!important;color:#52647b;padding:40px 10px}
+@media(max-width:850px){
+  .pc-cards {grid-template-columns:repeat(2,1fr);gap:8px}
+  .pc-cards section {padding:12px}
+  .pc-heading small {margin-left:0}
+  .pc-table th,.pc-table td {padding:9px 7px;font-size:12px}
+}

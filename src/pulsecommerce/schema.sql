@@ -84,3 +84,11 @@ CREATE INDEX IF NOT EXISTS idx_orders_source
     ON orders(source);
 CREATE INDEX IF NOT EXISTS idx_pipeline_metrics_recorded
     ON pipeline_metrics(recorded_at);
+CREATE INDEX IF NOT EXISTS idx_pipeline_metrics_batch
+    ON pipeline_metrics(batch_id);
+CREATE INDEX IF NOT EXISTS idx_batches_source_ref
+    ON batches(source_ref);
+CREATE INDEX IF NOT EXISTS idx_batches_recent
+    ON batches(created_at DESC, batch_id DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_ingested
+    ON orders(ingested_at DESC);

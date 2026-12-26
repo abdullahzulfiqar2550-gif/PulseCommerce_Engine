@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from pulsecommerce.normalize import CENT, ORDER_NAMESPACE, parse_money
+from pulsecommerce.normalize import ORDER_NAMESPACE, parse_money
 
 
 REQUIRED_COLUMNS = {
@@ -30,13 +30,17 @@ def _read_rows(payload: bytes) -> list[dict[str, str]]:
     if reader.fieldnames is None:
         raise ValueError("Kaggle CSV is missing its header row")
     columns = {name.strip().lower(): name for name in reader.fieldnames if name}
+    if len(columns) != len(reader.fieldnames) or "" in columns:
+        raise ValueError("CSV column names must be non-empty and unique")
     missing = REQUIRED_COLUMNS - set(columns)
     if missing:
         raise ValueError("Kaggle CSV is missing required columns: " + ", ".join(sorted(missing)))
-    return [
-        {key: (row.get(actual_name) or "").strip() for key, actual_name in columns.items()}
-        for row in reader
-    ]
+    rows = []
+    for row in reader:
+        if None in row or None in row.values():
+            raise ValueError(f"Wrong number of columns at CSV line {reader.line_num}")
+        rows.append({key: row[name].strip() for key, name in columns.items()})
+    return rows
 
 
 def _parse_timestamp(value: str) -> datetime:
@@ -68,8 +72,14 @@ def _parse_timestamp(value: str) -> datetime:
 def normalize_kaggle_csv(payload: bytes) -> list[dict[str, Any]]:
     rows = _read_rows(payload)
     grouped: dict[str, dict[str, Any]] = {}
+    seen = set()
 
     for row_number, row in enumerate(rows, start=2):
+        # The Kaggle export repeats whole rows. Keep distinct items in one order.
+        signature = tuple(row.values())
+        if signature in seen:
+            continue
+        seen.add(signature)
         order_id = row["orderid"]
         if not order_id:
             raise ValueError("OrderID must not be empty (CSV row " + str(row_number) + ")")
@@ -81,19 +91,27 @@ def normalize_kaggle_csv(payload: bytes) -> list[dict[str, Any]]:
             raise ValueError("Quantity must be a positive integer (CSV row " + str(row_number) + ")")
 
         unit_price = parse_money(row["unitprice"])
-        line_total = parse_money(row["totalamount"])
+        gross = unit_price * quantity
+        # In the full export TotalAmount is before discounts. Older files
+        # supply only TotalAmount and use it as the final amount.
+        line_total = parse_money(row.get("finalamount") or row["totalamount"])
         percent_text = row.get("discountpercent", "")
         discount_percent = parse_money(percent_text) if percent_text else Decimal("0")
         if discount_percent > 100:
             raise ValueError("DiscountPercent must not exceed 100")
-        discount_amount = (
-            unit_price * quantity * discount_percent / Decimal("100")
-        ).quantize(CENT)
+        if row.get("discountamount"):
+            discount_amount = parse_money(row["discountamount"])
+        elif row.get("finalamount"):
+            discount_amount = parse_money(gross - line_total)
+        else:
+            discount_amount = parse_money(gross * discount_percent / 100)
+        if row.get("finalamount"):
+            if parse_money(row["totalamount"]) != gross or gross - discount_amount != line_total:
+                raise ValueError(f"Amounts do not balance at CSV row {row_number}")
 
-        order = grouped.get(order_id)
-        if order is None:
-            order_time = _parse_timestamp(row["orderdate"])
-            order = {
+        order_time = _parse_timestamp(row["orderdate"])
+        if order_id not in grouped:
+            grouped[order_id] = {
                 "id": str(uuid.uuid5(ORDER_NAMESPACE, "kaggle_csv:" + order_id)),
                 "source": "kaggle_csv",
                 "source_order_id": order_id,
@@ -106,11 +124,13 @@ def normalize_kaggle_csv(payload: bytes) -> list[dict[str, Any]]:
                 "status": "historical",
                 "items": [],
             }
-            grouped[order_id] = order
-        elif order["customer_ref"] != (row["customerid"] or None):
+        order = grouped[order_id]
+        if order["customer_ref"] != (row["customerid"] or None):
             raise ValueError("CustomerID differs within order " + order_id)
+        elif order["order_time_utc"] != order_time:
+            raise ValueError("OrderDate differs within order " + order_id)
 
-        order["subtotal"] += unit_price * quantity
+        order["subtotal"] += gross
         order["discount_total"] += discount_amount
         order["grand_total"] += line_total
         order["items"].append(

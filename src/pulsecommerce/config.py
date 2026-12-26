@@ -6,9 +6,7 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env")
 
-STAGING_ROOT = Path(
-    os.getenv("STAGING_ROOT", str(PROJECT_ROOT / "data" / "staging" / "raw"))
-).resolve()
+STAGING_ROOT = (PROJECT_ROOT / os.getenv("STAGING_ROOT", "data/staging/raw")).resolve()
 REDIS_HOST = os.getenv("PULSE_REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("PULSE_REDIS_PORT", "6380"))
 DB_HOST = os.getenv("DB_HOST", "localhost")
@@ -38,6 +36,8 @@ WORKER_STOP_PREFIX = "pulse:workers:stop:"
 
 def staging_path(relative_path: str) -> Path:
     """Resolve a staged path while preventing queue data from escaping staging."""
+    if "\\" in relative_path or Path(relative_path).is_absolute():
+        raise ValueError("Staged path is outside the configured staging directory")
     candidate = (STAGING_ROOT / relative_path).resolve()
     if not candidate.is_relative_to(STAGING_ROOT):
         raise ValueError("Staged path is outside the configured staging directory")

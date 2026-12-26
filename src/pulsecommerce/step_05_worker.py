@@ -5,6 +5,7 @@ import signal
 import socket
 import threading
 import time
+from typing import cast
 from uuid import UUID
 
 from psycopg2 import DataError, IntegrityError
@@ -66,25 +67,26 @@ def process_entry(
 ) -> None:
     started_at = time.perf_counter()
     batch_id = fields["batch_id"]
-    if not mark_batch_processing(batch_id, worker_id):
+    record = mark_batch_processing(batch_id, worker_id)
+    if record is None:
         acknowledge(client, entry_id)
         return
-    raw_payload = read_staged_payload(fields["staged_path"], fields["checksum"])
-    if fields["source"] == "dummyjson":
-        orders = normalize_dummyjson(raw_payload)
-    elif fields["source"] == "kaggle_csv":
+    # Redis delivers a reference. PostgreSQL owns the metadata for that batch.
+    source, staged_path, checksum = record
+    raw_payload = read_staged_payload(staged_path, checksum)
+    if source in ("dummyjson", "synthetic"):
+        orders = normalize_dummyjson(raw_payload, source=source)
+    elif source == "kaggle_csv":
         orders = normalize_kaggle_csv(raw_payload)
-    elif fields["source"] == "olist":
+    elif source == "olist":
         orders = normalize_olist(raw_payload)
-    elif fields["source"] == "woocommerce":
+    elif source == "woocommerce":
         orders = normalize_woocommerce(raw_payload)
-    elif fields["source"] == "synthetic":
-        orders = normalize_dummyjson(raw_payload, source="synthetic")
     else:
-        raise ValueError("Unsupported source: " + fields["source"])
+        raise ValueError("Unsupported source: " + source)
     processing_time_ms = persist_batch(
         batch_id,
-        fields["checksum"],
+        checksum,
         worker_id,
         orders,
         started_at,
@@ -93,7 +95,7 @@ def process_entry(
     if processing_time_ms is None:
         return
     LOGGER.info(
-        "Committed batch %s with %s orders in %.2f ms",
+        "Committed batch %s with %s input orders in %.2f ms",
         batch_id,
         len(orders),
         processing_time_ms,
@@ -231,11 +233,10 @@ def _write_worker_heartbeat(
 ) -> None:
     heartbeat_key = WORKER_HEARTBEAT_PREFIX + worker_id
     while not stop_event.is_set():
-        client.set(
-            heartbeat_key,
-            str(time.time()),
-            ex=WORKER_HEARTBEAT_TTL_SECONDS,
-        )
+        try:
+            client.set(heartbeat_key, str(time.time()), ex=WORKER_HEARTBEAT_TTL_SECONDS)
+        except RedisError:
+            LOGGER.exception("Could not refresh heartbeat for %s", worker_id)
         stop_event.wait(WORKER_HEARTBEAT_INTERVAL_SECONDS)
 
 
@@ -278,7 +279,8 @@ def run_worker(
                 block=2000,
             )
             for _, entries in messages:
-                for entry_id, fields in entries:
+                # This client decodes stream IDs and fields as strings.
+                for entry_id, fields in cast(list[tuple[str, dict[str, str]]], entries):
                     if exit_after_claim:
                         LOGGER.warning("Demo crash after claiming %s", entry_id)
                         os._exit(86)
